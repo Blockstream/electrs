@@ -57,6 +57,9 @@ Each output results in the following new rows:
  * `"O{txid}{vout}" → "{scriptpubkey}{value}"`
  * `"a{funding-address-str}" → ""` (for prefix address search, only saved when `--address-search` is enabled)
 
+With spenttxouts-based indexing (used with Bitcoin Core v30+),
+each spending input also writes the `O` row for its spent prevout.
+
 ### `history`
 
 Each transaction results in the following new row:

@@ -649,22 +649,8 @@ impl Indexer {
         }
 
         if work.need_history {
-            // Need to flatten() because Bitcoin Core returns spenttxouts as a per-tx vector of
-            // prevouts, while the indexer expects a per-block prevouts vector.
-            let previous_txos: Vec<TxOut> = daemon
-                .get_spent_txouts(block_entry.entry.hash())?
-                .into_iter()
-                .flatten()
-                .collect();
-            self.store.history_db.write_rows(
-                index_block(&block_entry, &previous_txos, &self.iconfig),
-                self.flush,
-            );
-            self.store
-                .indexed_blockhashes
-                .write()
-                .unwrap()
-                .insert(*block_entry.entry.hash());
+            let previous_txos_by_tx = daemon.get_spent_txouts(block_entry.entry.hash())?;
+            self.index_spenttxouts(&block_entry, previous_txos_by_tx);
         }
 
         let processed = processed_blocks.fetch_add(1, Ordering::Relaxed) + 1;
@@ -687,6 +673,45 @@ impl Indexer {
         }
 
         Ok(())
+    }
+
+    #[cfg(not(feature = "liquid"))]
+    fn index_spenttxouts(&self, block_entry: &BlockEntry, previous_txos_by_tx: Vec<Vec<TxOut>>) {
+        // Write spent prevouts before history so local undo works even when funding
+        // blocks were not indexed. Existing O rows are safe to rewrite (guaranteed same value).
+        // This iteration also validates transaction and input counts through zip_eq,
+        // before flattening removes transaction boundaries.
+        self.store.txstore_db.write_rows(
+            block_entry
+                .block
+                .txdata
+                .iter()
+                .skip(1) // skip coinbase
+                .zip_eq(&previous_txos_by_tx)
+                .flat_map(|(tx, prevouts)| tx.input.iter().zip_eq(prevouts))
+                .map(|(txin, prevout)| {
+                    TxOutRow::new(
+                        txin.previous_output.txid.as_byte_array(),
+                        txin.previous_output.vout as usize,
+                        prevout,
+                    )
+                    .into_row()
+                })
+                .collect(),
+            self.flush,
+        );
+        // Flatten Core's per-transaction vector shape into the indexer's per-block vector shape
+        let previous_txos: Vec<TxOut> = previous_txos_by_tx.into_iter().flatten().collect();
+
+        self.store.history_db.write_rows(
+            index_block(block_entry, &previous_txos, &self.iconfig),
+            self.flush,
+        );
+        self.store
+            .indexed_blockhashes
+            .write()
+            .unwrap()
+            .insert(*block_entry.entry.hash());
     }
 
     fn add(&self, blocks: &[&BlockEntry]) {
@@ -2371,6 +2396,143 @@ mod tests {
 
                 assert_eq!(store.headers().len(), 2);
                 assert_eq!(store.headers().tip(), chain[1].hash());
+            }
+        }
+    }
+
+    #[cfg(not(feature = "liquid"))]
+    mod indexer_recovery {
+        use super::*;
+        use bitcoin::{
+            absolute, block, merkle_tree, transaction::Version, Amount, ScriptBuf, TxIn,
+        };
+        use std::path::Path;
+
+        #[test]
+        fn undo_without_funding_block() {
+            let funding = test_tx(OutPoint::null(), 100, 0x51);
+            let outpoint = OutPoint::new(funding.compute_txid(), 0);
+            let spending = test_tx(outpoint, 90, 0x52);
+            let spent_prevout = funding.output[0].clone();
+            let block = test_block(
+                vec![test_tx(OutPoint::null(), 50, 0x54), spending],
+                2,
+                BlockHash::from_byte_array([1; 32]),
+            );
+            let dir = tempfile::tempdir().unwrap();
+            let indexer = test_indexer(dir.path());
+
+            // Index the spending block
+            indexer.add(&[&block]);
+            indexer.index_spenttxouts(&block, vec![vec![spent_prevout]]);
+            assert!(indexer.store.history_db.iter_scan(b"").next().is_some());
+
+            // Undo the spending block, without ever indexing the funding block
+            indexer.process_stale(vec![block.entry]).unwrap();
+            assert!(indexer.store.history_db.iter_scan(b"").next().is_none());
+        }
+
+        #[test]
+        fn startup_cleanup_undoes_stale() {
+            let first = test_block(
+                vec![test_tx(OutPoint::null(), 50, 0x51)],
+                0,
+                BlockHash::all_zeros(),
+            );
+            let second = test_block(
+                vec![test_tx(OutPoint::null(), 50, 0x52)],
+                1,
+                *first.entry.hash(),
+            );
+            let third = test_block(
+                vec![test_tx(OutPoint::null(), 50, 0x53)],
+                2,
+                *second.entry.hash(),
+            );
+
+            let dir = tempfile::tempdir().unwrap();
+            let indexer = test_indexer(dir.path());
+
+            for block in [&first, &second, &third] {
+                indexer.add(&[block]);
+                indexer.index(&[block]);
+            }
+
+            // Restart with the first block published as the saved tip
+            indexer.store.update_tip(first.entry.hash());
+            drop(indexer);
+            let indexer = test_indexer(dir.path());
+
+            // Trigger startup recovery with only the second block in new_headers,
+            // so the third block is undone as stale
+            indexer
+                .stale_history_startup_recovery(std::slice::from_ref(&second.entry))
+                .unwrap();
+            assert_eq!(
+                *indexer.store.indexed_blockhashes.read().unwrap(),
+                HashSet::from([*first.entry.hash(), *second.entry.hash()]),
+            );
+        }
+
+        fn test_tx(previous_output: OutPoint, value: u64, script: u8) -> Transaction {
+            Transaction {
+                version: Version::TWO,
+                lock_time: absolute::LockTime::ZERO,
+                input: vec![TxIn {
+                    previous_output,
+                    ..Default::default()
+                }],
+                output: vec![TxOut {
+                    value: Amount::from_sat(value),
+                    script_pubkey: ScriptBuf::from_bytes(vec![script]),
+                }],
+            }
+        }
+
+        fn test_block(
+            txdata: Vec<Transaction>,
+            height: usize,
+            prev_blockhash: BlockHash,
+        ) -> BlockEntry {
+            let txids: Vec<_> = txdata.iter().map(|tx| tx.compute_txid()).collect();
+            let hashes = txids.iter().map(|txid| txid.to_raw_hash());
+            let block = Block {
+                header: block::Header {
+                    version: block::Version::ONE,
+                    prev_blockhash,
+                    merkle_root: merkle_tree::calculate_root(hashes).unwrap().into(),
+                    time: 0,
+                    bits: Default::default(),
+                    nonce: 0,
+                },
+                txdata,
+            };
+            BlockEntry {
+                size: block.total_size() as u32,
+                txids,
+                entry: HeaderEntry::new(height, block.block_hash(), block.header),
+                block,
+            }
+        }
+
+        fn test_indexer(path: &Path) -> Indexer {
+            let metrics = Metrics::new("127.0.0.1:0".parse().unwrap());
+            Indexer {
+                store: Arc::new(Store::from_db(Arc::new(db::open_test_rocksdb(path)))),
+                flush: DBFlush::Disable,
+                iconfig: IndexerConfig {
+                    address_search: false,
+                    index_unspendables: false,
+                    network: Network::Regtest,
+                    block_batch_size: 1,
+                    use_spenttxouts: true,
+                },
+                duration: metrics
+                    .histogram_vec(HistogramOpts::new("duration", "duration"), &["step"]),
+                tip_metric: metrics.gauge(MetricOpts::new("tip", "tip")),
+                sync_height: metrics.gauge(MetricOpts::new("height", "height")),
+                sync_progress: metrics.float_gauge(MetricOpts::new("progress", "progress")),
+                pending_startup_recovery: true,
             }
         }
     }

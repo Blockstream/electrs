@@ -45,6 +45,11 @@ recovery code.
 - A block is fully indexed only when both txstore and history are complete.
 - A block's txstore-side rows required for recovery are written before, or in
   the same atomic write as, that block's history-side rows.
+- Those recovery rows include every spent-prevout `O` row. Spenttxouts indexing
+  writes the spent prevouts before the spending block's history, independently
+  of funding-block processing. Legacy indexing processes batches in chain order
+  and writes each batch's txstore rows before its history, ensuring funding
+  outputs are available before spending inputs are indexed.
 
 ### Startup Recovery
 
@@ -188,6 +193,9 @@ recovery code.
    update range and required flushes complete. On restart, completed blocks
    beyond `t` remain staged; the next `update()` fills gaps and skips
    already-complete blocks.
+
+   Each spending block persists its prevouts before history, so stale undo works
+   even when its funding blocks were not indexed.
 
    Result: correct.
 
