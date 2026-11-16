@@ -16,7 +16,7 @@ use serde_json::{from_str, Value};
 
 use electrs_macros::trace;
 
-use crate::chain::Txid;
+use crate::chain::{BlockHash, Txid};
 use crate::config::{Config, RpcLogging};
 use crate::electrum::client_io::write_to_client;
 use crate::electrum::response::{
@@ -183,6 +183,8 @@ struct Connection {
     // Mempool touched-epoch snapshot from this connection's last periodic tick;
     // None forces a full subscription scan (first tick / after pruning).
     mempool_touched_epoch: Option<u64>,
+    // Track the tip independently of header subscriptions.
+    last_tick_tip: Option<BlockHash>,
     // Shared with the connection reaper (via a Weak), which enforces the
     // maximum connection age by shutting the socket down at the deadline.
     stream: Arc<TcpStream>,
@@ -234,6 +236,7 @@ impl Connection {
             last_header_entry: None, // disable header subscription for now
             status_hashes: HashMap::new(),
             mempool_touched_epoch: None,
+            last_tick_tip: None,
             stream,
             addr,
             sender,
@@ -733,6 +736,11 @@ impl Connection {
                     "params": [header]}),
                 ));
             }
+        }
+        let tip = self.query.chain().best_hash();
+        if self.last_tick_tip != Some(tip) {
+            tip_changed = true;
+            self.last_tick_tip = Some(tip);
         }
         // Delta-driven fast path: on a mempool-only tick (no new block), only
         // re-check subscriptions whose scripthash the mempool actually touched
