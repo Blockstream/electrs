@@ -473,6 +473,133 @@ fn test_electrum_scripthash_get_mempool() -> Result<()> {
     Ok(())
 }
 
+fn electrum_scripthash(addr: &Address) -> String {
+    use bitcoin::hashes::{sha256, Hash};
+    use bitcoin::hex::DisplayHex;
+
+    let mut hash = sha256::Hash::hash(addr.script_pubkey().as_bytes()).to_byte_array();
+    hash.reverse();
+    hash.to_lower_hex_string()
+}
+
+fn read_line(stream: &mut TcpStream) -> String {
+    let mut result = vec![];
+    loop {
+        let mut buf = [0u8];
+        stream.read_exact(&mut buf).unwrap();
+        if buf[0] == b'\n' {
+            break;
+        }
+        result.push(buf[0]);
+    }
+    std::str::from_utf8(&result).unwrap().to_string()
+}
+
+fn wait_until(mut condition: impl FnMut() -> bool) {
+    for _ in 0..50 {
+        if condition() {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    panic!("condition not met within 5 seconds");
+}
+
+/// Test the subscription metrics: notifications written, status checks, and the
+/// per-subscription notification count and lifetime recorded when a subscription ends
+#[cfg_attr(not(feature = "liquid"), test)]
+#[cfg_attr(feature = "liquid", allow(dead_code))]
+fn test_electrum_subscription_metrics() -> Result<()> {
+    let (electrum_server, electrum_addr, mut tester) = common::init_electrum_tester()?;
+
+    let funded_addr = tester.newaddress()?;
+    let funded = electrum_scripthash(&funded_addr);
+    let idle = electrum_scripthash(&tester.newaddress()?);
+    let request = |method: &str, scripthash: &str, id: u32| {
+        format!(
+            "{{\"jsonrpc\": \"2.0\", \"method\": \"{}\", \"params\": [\"{}\"], \"id\": {}}}",
+            method, scripthash, id
+        )
+    };
+    let scripthash_notifications = |tester: &common::TestRunner| {
+        tester.labeled_counter_value("electrum_notifications_sent_total", "type", "scripthash")
+    };
+
+    let mut stream = TcpStream::connect(electrum_addr).unwrap();
+    write_and_read(
+        &mut stream,
+        &request("blockchain.scripthash.subscribe", &funded, 1),
+    );
+    write_and_read(
+        &mut stream,
+        &request("blockchain.scripthash.subscribe", &idle, 2),
+    );
+    assert_eq!(tester.gauge_value("electrum_subscriptions"), 2.0);
+    assert_eq!(scripthash_notifications(&tester), 0.0);
+    assert_eq!(
+        tester.labeled_counter_value("electrum_notifications_sent_total", "type", "headers"),
+        0.0
+    );
+
+    tester.send(&funded_addr, "0.1 BTC".parse().unwrap())?;
+    electrum_server.notify();
+    let notification = read_line(&mut stream);
+    assert!(notification.contains("blockchain.scripthash.subscribe"));
+    assert!(notification.contains(&funded));
+    wait_until(|| scripthash_notifications(&tester) == 1.0);
+    assert!(tester.counter_value("electrum_subscription_checks_total") >= 2.0);
+
+    // re-subscribing keeps the notification count of the existing subscription
+    write_and_read(
+        &mut stream,
+        &request("blockchain.scripthash.subscribe", &funded, 3),
+    );
+    assert_eq!(tester.gauge_value("electrum_subscriptions"), 2.0);
+    assert_eq!(
+        tester
+            .histogram_snapshot("electrum_subscription_notifications")
+            .0,
+        0
+    );
+
+    let s = write_and_read(
+        &mut stream,
+        &request("blockchain.scripthash.unsubscribe", &funded, 4),
+    );
+    assert!(s.contains("\"result\":true"));
+    let (count, sum, _) = tester.histogram_snapshot("electrum_subscription_notifications");
+    assert_eq!((count, sum), (1, 1.0));
+    assert_eq!(
+        tester
+            .histogram_snapshot("electrum_subscription_lifetime_seconds")
+            .0,
+        1
+    );
+    assert_eq!(tester.gauge_value("electrum_subscriptions"), 1.0);
+
+    // closing the connection ends the remaining subscription, which received nothing
+    drop(stream);
+    wait_until(|| {
+        tester
+            .histogram_snapshot("electrum_subscription_notifications")
+            .0
+            == 2
+    });
+    let (count, sum, buckets) = tester.histogram_snapshot("electrum_subscription_notifications");
+    assert_eq!((count, sum), (2, 1.0));
+    assert_eq!(buckets[0], (0.0, 1));
+    assert_eq!(
+        tester
+            .histogram_snapshot("electrum_subscription_lifetime_seconds")
+            .0,
+        2
+    );
+    assert_eq!(tester.gauge_value("electrum_subscriptions"), 0.0);
+    assert_eq!(scripthash_notifications(&tester), 1.0);
+
+    Ok(())
+}
+
 /// Test blockchain.transaction.broadcast_package submits a package via bitcoind's submitpackage
 #[cfg(not(feature = "liquid"))]
 #[test]

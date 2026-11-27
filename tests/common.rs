@@ -475,6 +475,46 @@ impl TestRunner {
             })
             .collect()
     }
+
+    pub fn labeled_counter_value(&self, name: &str, label: &str, value: &str) -> f64 {
+        self.metrics
+            .gather()
+            .iter()
+            .filter(|family| family.name() == name)
+            .flat_map(|family| family.get_metric())
+            .filter(|metric| {
+                metric
+                    .get_label()
+                    .iter()
+                    .any(|l| l.name() == label && l.value() == value)
+            })
+            .map(|metric| metric.get_counter().value())
+            .sum()
+    }
+
+    /// (observation count, sum, cumulative count per finite upper bound) of an unlabeled histogram.
+    pub fn histogram_snapshot(&self, name: &str) -> (u64, f64, Vec<(f64, u64)>) {
+        self.metrics
+            .gather()
+            .iter()
+            .filter(|family| family.name() == name)
+            .flat_map(|family| family.get_metric())
+            .map(|metric| {
+                let histogram = metric.get_histogram();
+                let buckets = histogram
+                    .get_bucket()
+                    .iter()
+                    .map(|b| (b.upper_bound(), b.cumulative_count()))
+                    .collect();
+                (
+                    histogram.get_sample_count(),
+                    histogram.get_sample_sum(),
+                    buckets,
+                )
+            })
+            .next()
+            .unwrap_or_default()
+    }
 }
 
 pub fn init_rest_tester() -> Result<(rest::Handle, net::SocketAddr, TestRunner)> {
