@@ -44,8 +44,13 @@ impl WalletTester {
         .create_wallet_no_persist()
         .expect("valid descriptors");
 
-        let client = electrum_client::Client::new(&format!("tcp://{}", electrum_addr))
-            .expect("connect to electrs");
+        // Bound every RPC wait so a stalled server fails the test instead of hanging CI.
+        let config = electrum_client::ConfigBuilder::new()
+            .timeout(Some(std::time::Duration::from_secs(15)))
+            .build();
+        let client =
+            electrum_client::Client::from_config(&format!("tcp://{}", electrum_addr), config)
+                .expect("connect to electrs");
         let client = BdkElectrumClient::new(client);
 
         Ok(WalletTester {
@@ -193,8 +198,8 @@ fn test_electrum_payment() -> Result<()> {
         .0
         .contains(&txid.to_string()));
 
-    // The change output (0.3 - 0.16 - 0.001 fee) is unconfirmed until mined.
-    wt.tester.sync()?;
+    // No forced mempool sync here: broadcast must index the accepted tx locally, so the wallet
+    // sees the unconfirmed change output (0.3 - 0.16 - 0.001 fee) straight away.
     wt.sync_wallet();
     assert_eq!(
         wt.wallet.calculate_fee(&tx).unwrap(),
