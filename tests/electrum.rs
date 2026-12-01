@@ -206,11 +206,17 @@ fn test_electrum_payment() -> Result<()> {
         Amount::from_sat(100_000)
     );
     wt.assert_balance(0, 13_900_000);
+    assert_eq!(
+        wt.confirmation_height(txid),
+        None,
+        "unconfirmed before mining"
+    );
 
     wt.tester.mine()?;
+    let mined_height = wt.tester.get_block_count()? as u32;
     wt.sync_wallet();
     wt.assert_balance(13_900_000, 0);
-    assert!(wt.confirmation_height(txid).is_some());
+    assert_eq!(wt.confirmation_height(txid), Some(mined_height));
 
     Ok(())
 }
@@ -251,16 +257,28 @@ fn test_electrum_subscription_notifications() -> Result<()> {
     ));
     assert!(reply["result"].is_null(), "unused script has no status");
 
+    // Electrum status: hex(sha256("<txid>:<height>:")) over the history, where height is 0 for
+    // a mempool tx with confirmed inputs.
+    let txid = tester.send(&addr, "0.1 BTC".parse().unwrap())?;
+    let expected_status = |height: u64| {
+        sha256::Hash::hash(format!("{}:{}:", txid, height).as_bytes())
+            .to_byte_array()
+            .to_lower_hex_string()
+    };
+
     // A mempool tx changes the script's status.
-    tester.send(&addr, "0.1 BTC".parse().unwrap())?;
     electrum_server.notify();
     let note = parse(&read_line(&mut stream));
     assert_eq!(note["method"], "blockchain.scripthash.subscribe");
     assert_eq!(note["params"][0], scripthash.as_str());
-    let mempool_status = note["params"][1].as_str().unwrap().to_string();
+    assert_eq!(note["params"][1], expected_status(0).as_str());
 
-    // Mining it pushes a new header and a new (confirmed) status.
-    tester.mine()?;
+    // Mining it pushes the new header and the confirmed status.
+    let block_hash = tester.mine()?;
+    let header_hex: String = tester.node_client().call(
+        "getblockheader",
+        &[json!(block_hash.to_string()), json!(false)],
+    )?;
     electrum_server.notify();
     let mut notes: Vec<serde_json::Value> =
         (0..2).map(|_| parse(&read_line(&mut stream))).collect();
@@ -270,9 +288,13 @@ fn test_electrum_subscription_notifications() -> Result<()> {
         notes[0]["params"][0]["height"].as_u64(),
         Some(tip_height + 1)
     );
+    assert_eq!(notes[0]["params"][0]["hex"], header_hex.as_str());
     assert_eq!(notes[1]["method"], "blockchain.scripthash.subscribe");
     assert_eq!(notes[1]["params"][0], scripthash.as_str());
-    assert_ne!(notes[1]["params"][1].as_str().unwrap(), mempool_status);
+    assert_eq!(
+        notes[1]["params"][1],
+        expected_status(tip_height + 1).as_str()
+    );
 
     Ok(())
 }
