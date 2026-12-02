@@ -711,6 +711,17 @@ impl Connection {
                 self.handshakes.with_label_values(&["ok"]).inc();
                 Ok(())
             }
+            // Served but busy (503, e.g. a full -rpcworkqueue). Counted apart from "rejected"
+            // so overload is not mistaken for misconfiguration. The status is logged, not the
+            // body, to keep upstream text out of logs.
+            Ok(response) if response.is_service_unavailable() => {
+                self.handshakes.with_label_values(&["unavailable"]).inc();
+                debug!(
+                    "daemon handshake got HTTP 503 addr='{}' status='{}'",
+                    self.active_addr, response.status
+                );
+                Ok(())
+            }
             // Served but refused (e.g. 401 bad cookie, 403 -rpcwhitelist). Counted apart
             // from "ok" so a misconfigured daemon or a non-bitcoind listener stands out.
             Ok(response) => {
@@ -1032,7 +1043,19 @@ impl HttpResponse {
         })
     }
 
+    fn is_service_unavailable(&self) -> bool {
+        let mut parts = self.status.split_ascii_whitespace();
+        matches!(parts.next(), Some("HTTP/1.0" | "HTTP/1.1")) && parts.next() == Some("503")
+    }
+
     fn into_jsonrpc_body(self) -> Result<String> {
+        // bitcoind returns 503 when its RPC work queue is full. Internal callers back off
+        // and retry. Use a fixed message because errors can reach logs and API clients.
+        if self.is_service_unavailable() {
+            bail!(ErrorKind::Connection(
+                "daemon returned HTTP 503 Service Unavailable".to_owned()
+            ));
+        }
         // A JSON-RPC reply always has a body. bitcoind sends empty ones for 401 (bad cookie)
         // and 403 (-rpcwhitelist), and treating those as connection failures makes the
         // caller reconnect and retry, and the client path report the daemon as unavailable.
@@ -1048,16 +1071,6 @@ impl HttpResponse {
                 debug!("RPC HTTP 500 error: {}", self.body);
                 Ok(self.body) // the body should have a JSONRPC error field
             }
-            // bitcoind answers 503 "Work queue depth exceeded" when its RPC work queue
-            // (-rpcworkqueue) is full. That clears once the queue drains, so treat it like a
-            // dropped connection: the singleton path waits, reconnects and retries, as it does
-            // during warmup, and the client path reports the daemon as unavailable. As a plain
-            // error it ended the main loop and stopped electrs.
-            "HTTP/1.1 503 Service Unavailable" => bail!(ErrorKind::Connection(format!(
-                "daemon is busy status='{}' body='{}'",
-                self.status,
-                self.body.trim()
-            ))),
             _ => bail!(
                 "request failed {:?}: {:?} = {:?}",
                 self.status,
@@ -2301,11 +2314,9 @@ mod tests {
         });
 
         let err = connection.recv().unwrap_err();
-        let msg = connection_error(&err);
-        assert!(
-            msg.contains("daemon is busy") && msg.contains("Work queue depth exceeded"),
-            "expected a busy daemon connection error, got {:?}",
-            msg
+        assert_eq!(
+            connection_error(&err),
+            "daemon returned HTTP 503 Service Unavailable"
         );
         server.join().unwrap();
     }
@@ -2497,6 +2508,55 @@ mod tests {
             proxy_rpc: CounterVec::new(MetricOpts::new("test_proxied", "test"), &["result"])
                 .unwrap(),
         }
+    }
+
+    #[test]
+    fn retry_request_recovers_from_http_503() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut config = config_for(listener.local_addr().unwrap());
+        let (signal_sender, signal_receiver) = crossbeam_channel::bounded(0);
+        config.signal = Waiter::start(signal_receiver);
+        let server = thread::spawn(move || {
+            for exchange in [
+                [
+                    ("uptime", None),
+                    ("getblockcount", Some("HTTP/1.0 503 Busy")),
+                ],
+                [("uptime", Some("HTTP/1.1 503")), ("getblockcount", None)],
+            ] {
+                let (mut socket, _) = listener.accept().unwrap();
+                socket.set_read_timeout(Some(secs(5))).unwrap();
+                let mut reader = std::io::BufReader::new(socket.try_clone().unwrap());
+                for (method, unavailable_status) in exchange {
+                    let request = read_request(&mut reader).unwrap();
+                    assert_eq!(request["method"], method);
+                    let (status, body) = match unavailable_status {
+                        Some(status) => (status, "Work queue depth exceeded".to_owned()),
+                        None => (
+                            "HTTP/1.1 200 OK",
+                            json!({"result": 42, "error": null, "id": request["id"]}).to_string(),
+                        ),
+                    };
+                    write!(
+                        socket,
+                        "{}\r\nContent-Length: {}\r\n\r\n{}",
+                        status,
+                        body.len(),
+                        body
+                    )
+                    .unwrap();
+                }
+            }
+            // If a further retry is attempted, stop it instead of leaving the test waiting.
+            drop(signal_sender);
+        });
+
+        let daemon = daemon_for(config);
+        assert_eq!(daemon.request("getblockcount", json!([])).unwrap(), 42);
+        server.join().unwrap();
+        assert_eq!(handshake_count(&daemon.connection_config, "ok"), 1);
+        assert_eq!(handshake_count(&daemon.connection_config, "unavailable"), 1);
+        assert_eq!(handshake_count(&daemon.connection_config, "rejected"), 0);
     }
 
     #[test]
