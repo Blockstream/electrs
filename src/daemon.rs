@@ -712,14 +712,11 @@ impl Connection {
                 Ok(())
             }
             // Served but busy (503, e.g. a full -rpcworkqueue). Counted apart from "rejected"
-            // so overload is not mistaken for misconfiguration. The status is logged, not the
-            // body, to keep upstream text out of logs.
+            // so overload is not mistaken for misconfiguration. Only fixed text is logged: the
+            // reason phrase and body come from upstream.
             Ok(response) if response.is_service_unavailable() => {
                 self.handshakes.with_label_values(&["unavailable"]).inc();
-                debug!(
-                    "daemon handshake got HTTP 503 addr='{}' status='{}'",
-                    self.active_addr, response.status
-                );
+                debug!("daemon handshake got HTTP 503 addr='{}'", self.active_addr);
                 Ok(())
             }
             // Served but refused (e.g. 401 bad cookie, 403 -rpcwhitelist). Counted apart
@@ -860,8 +857,9 @@ impl Connection {
                 None => {
                     let supported = match self.probe_fee_rate_estimator() {
                         Ok(supported) => supported,
-                        // Transport failures and warmup are retried by the caller.
+                        // Transport failures, overload and warmup are retried by the caller.
                         Err(e @ Error(ErrorKind::Connection(_), _))
+                        | Err(e @ Error(ErrorKind::DaemonOverloaded(_), _))
                         | Err(e @ Error(ErrorKind::RpcError(-28, _, _), _)) => return Err(e),
                         // Fee estimates worked before this probe existed, so a rejected
                         // probe (e.g. getnetworkinfo outside -rpcwhitelist) must not stop them.
@@ -899,7 +897,9 @@ impl Connection {
         // Read the raw response: through `recv` an empty 403 is a connection error, which
         // would make the fee request reconnect and retry forever.
         let response = self.read_response_by(Instant::now() + self.recv_budget)?;
-        if response.content_length == 0 {
+        // A 503 is overload, not a rejection, even with an empty body: `into_jsonrpc_body`
+        // reports it so the caller retries instead of caching "unsupported".
+        if response.content_length == 0 && !response.is_service_unavailable() {
             bail!("getnetworkinfo was rejected status='{}'", response.status);
         }
         let reply = from_str(&response.into_jsonrpc_body()?).chain_err(|| "invalid JSON")?;
@@ -1052,7 +1052,7 @@ impl HttpResponse {
         // bitcoind returns 503 when its RPC work queue is full. Internal callers back off
         // and retry. Use a fixed message because errors can reach logs and API clients.
         if self.is_service_unavailable() {
-            bail!(ErrorKind::Connection(
+            bail!(ErrorKind::DaemonOverloaded(
                 "daemon returned HTTP 503 Service Unavailable".to_owned()
             ));
         }
@@ -1389,9 +1389,29 @@ impl Daemon {
         parse_jsonrpc_reply(reply, method, id)
     }
 
-    fn retry_request(&self, method: &str, params: &Value) -> Result<Value> {
+    /// Retry transport failures, warmup and overload until the request succeeds. With an
+    /// `overload_budget`, overload (HTTP 503) is retried only within that budget and then
+    /// returned, so a caller serving an API client is not held for the whole overload.
+    fn retry_request(
+        &self,
+        method: &str,
+        params: &Value,
+        overload_budget: Option<Duration>,
+    ) -> Result<Value> {
+        let overload_deadline = overload_budget.map(|budget| Instant::now() + budget);
         loop {
             match self.handle_request(method, &params) {
+                Err(e @ Error(ErrorKind::DaemonOverloaded(_), _)) => {
+                    if overload_deadline
+                        .is_some_and(|deadline| Instant::now() + Duration::from_secs(3) >= deadline)
+                    {
+                        return Err(e);
+                    }
+                    warn!("bitcoind is overloaded: {}", e.display_chain());
+                    self.signal.wait(Duration::from_secs(3), false)?;
+                    self.conn.lock().unwrap().replace()?;
+                    continue;
+                }
                 Err(e @ Error(ErrorKind::Connection(_), _)) => {
                     warn!("reconnecting to bitcoind: {}", e.display_chain());
                     self.signal.wait(Duration::from_secs(3), false)?;
@@ -1411,7 +1431,15 @@ impl Daemon {
 
     #[trace]
     fn request(&self, method: &str, params: Value) -> Result<Value> {
-        self.retry_request(method, &params)
+        self.retry_request(method, &params, None)
+    }
+
+    /// Like `request`, but for reads made on behalf of an API client (light mode): overload
+    /// is retried for at most `DAEMON_PROXY_RPC_TIMEOUT`, then returned as
+    /// `DaemonOverloaded` instead of holding the client's thread until it clears.
+    #[trace]
+    fn request_for_client(&self, method: &str, params: Value) -> Result<Value> {
+        self.retry_request(method, &params, Some(*DAEMON_PROXY_RPC_TIMEOUT))
     }
 
     /// Perform one RPC on a fresh connection isolated from singleton RPC users.
@@ -1470,6 +1498,10 @@ impl Daemon {
                         self.proxy_rpc.with_label_values(&["unavailable"]).inc();
                         Err(ErrorKind::DaemonUnavailable(msg).into())
                     }
+                    None if matches!(err.kind(), ErrorKind::DaemonOverloaded(_)) => {
+                        self.proxy_rpc.with_label_values(&["overloaded"]).inc();
+                        Err(ErrorKind::DaemonOverloaded(format!("{} failed", method)).into())
+                    }
                     None => {
                         self.proxy_rpc.with_label_values(&["error"]).inc();
                         Err(err)
@@ -1522,7 +1554,7 @@ impl Daemon {
                 daemon
                     .get()
                     .expect("just initialized above")
-                    .retry_request(&method, &params)
+                    .retry_request(&method, &params, None)
             })
         })
     }
@@ -1597,6 +1629,13 @@ impl Daemon {
     #[trace]
     pub fn getblock_raw(&self, blockhash: &BlockHash, verbose: u32) -> Result<Value> {
         self.request("getblock", json!([blockhash, verbose]))
+    }
+
+    /// `getblock_raw` for a light-mode read made on behalf of an API client: overload is
+    /// returned as `DaemonOverloaded` after a bounded retry instead of retried until it clears.
+    #[trace]
+    pub fn getblock_raw_for_client(&self, blockhash: &BlockHash, verbose: u32) -> Result<Value> {
+        self.request_for_client("getblock", json!([blockhash, verbose]))
     }
 
     #[trace]
@@ -1689,13 +1728,15 @@ impl Daemon {
     }
 
     #[trace]
-    pub fn gettransaction_raw(
+    /// Fetch a confirmed transaction for a light-mode read made on behalf of an API client:
+    /// overload is returned as `DaemonOverloaded` after a bounded retry.
+    pub fn gettransaction_raw_for_client(
         &self,
         txid: &Txid,
         blockhash: &BlockHash,
         verbose: bool,
     ) -> Result<Value> {
-        self.request("getrawtransaction", json!([txid, verbose, blockhash]))
+        self.request_for_client("getrawtransaction", json!([txid, verbose, blockhash]))
     }
 
     /// Fetch a mempool transaction on behalf of an API client broadcast/package path.
@@ -2297,8 +2338,8 @@ mod tests {
     }
 
     #[test]
-    fn recv_treats_a_full_work_queue_as_a_connection_error() {
-        // What bitcoind sends when -rpcworkqueue is full. As a connection error, the singleton
+    fn recv_reports_a_full_work_queue_as_overloaded() {
+        // What bitcoind sends when -rpcworkqueue is full. As DaemonOverloaded, the singleton
         // path waits and retries instead of ending the main loop.
         let (mut connection, server) = fake_daemon(secs(5), |mut socket| {
             let body = "Work queue depth exceeded";
@@ -2314,10 +2355,56 @@ mod tests {
         });
 
         let err = connection.recv().unwrap_err();
-        assert_eq!(
-            connection_error(&err),
-            "daemon returned HTTP 503 Service Unavailable"
+        match err.kind() {
+            ErrorKind::DaemonOverloaded(msg) => {
+                assert_eq!(msg, "daemon returned HTTP 503 Service Unavailable")
+            }
+            other => panic!("expected DaemonOverloaded, got {:?}", other),
+        }
+        server.join().unwrap();
+    }
+
+    #[test]
+    #[cfg(not(feature = "liquid"))]
+    fn fee_estimator_probe_does_not_cache_an_empty_503() {
+        // An empty 503 is still overload, not a rejected probe: it must reach the caller's
+        // retry instead of caching "unsupported" for the connection.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let config = config_for(listener.local_addr().unwrap());
+        let server = thread::spawn(move || {
+            let (socket, _) = listener.accept().unwrap();
+            socket.set_read_timeout(Some(secs(5))).unwrap();
+            let mut writer = socket.try_clone().unwrap();
+            let mut reader = std::io::BufReader::new(socket);
+            assert_eq!(read_request(&mut reader).unwrap()["method"], "uptime");
+            let body = json!({"result": 0, "error": null, "id": 0}).to_string();
+            write!(
+                writer,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{}",
+                body.len(),
+                body
+            )
+            .unwrap();
+            assert_eq!(
+                read_request(&mut reader).unwrap()["method"],
+                "getnetworkinfo"
+            );
+            writer
+                .write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n")
+                .unwrap();
+        });
+
+        let mut connection = config.connect_once(secs(5)).unwrap();
+        let request = json!({"method": "estimatesmartfee", "params": [2, "ECONOMICAL"], "id": 1});
+        let err = connection
+            .encode_request("estimatesmartfee", &request)
+            .unwrap_err();
+        assert!(
+            matches!(err.kind(), ErrorKind::DaemonOverloaded(_)),
+            "{:?}",
+            err
         );
+        assert_eq!(connection.fee_rate_estimator_supported, None);
         server.join().unwrap();
     }
 
@@ -2557,6 +2644,55 @@ mod tests {
         assert_eq!(handshake_count(&daemon.connection_config, "ok"), 1);
         assert_eq!(handshake_count(&daemon.connection_config, "unavailable"), 1);
         assert_eq!(handshake_count(&daemon.connection_config, "rejected"), 0);
+    }
+
+    #[test]
+    fn bounded_retry_returns_overload_to_the_client() {
+        // With an overload budget (light-mode client reads), a 503 is returned once the
+        // budget cannot cover another wait, rather than retried until bitcoind recovers.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let config = config_for(listener.local_addr().unwrap());
+        let server = thread::spawn(move || {
+            let (socket, _) = listener.accept().unwrap();
+            socket.set_read_timeout(Some(secs(5))).unwrap();
+            let mut writer = socket.try_clone().unwrap();
+            let mut reader = std::io::BufReader::new(socket);
+            for (method, status, body) in [
+                (
+                    "uptime",
+                    "HTTP/1.1 200 OK",
+                    json!({"result": 0, "error": null, "id": 0}).to_string(),
+                ),
+                (
+                    "getblock",
+                    "HTTP/1.1 503 Service Unavailable",
+                    "Work queue depth exceeded".to_owned(),
+                ),
+            ] {
+                assert_eq!(read_request(&mut reader).unwrap()["method"], method);
+                write!(
+                    writer,
+                    "{}\r\nContent-Length: {}\r\n\r\n{}",
+                    status,
+                    body.len(),
+                    body
+                )
+                .unwrap();
+            }
+        });
+
+        let daemon = daemon_for(config);
+        let started = Instant::now();
+        let err = daemon
+            .retry_request("getblock", &json!([]), Some(secs(1)))
+            .unwrap_err();
+        assert!(
+            matches!(err.kind(), ErrorKind::DaemonOverloaded(_)),
+            "{:?}",
+            err
+        );
+        assert!(started.elapsed() < secs(1), "{:?}", started.elapsed());
+        server.join().unwrap();
     }
 
     #[test]
