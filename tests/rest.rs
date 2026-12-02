@@ -2514,7 +2514,8 @@ fn test_rest_mempool_rbf_reconciled_on_package_broadcast() -> Result<()> {
 #[cfg(not(feature = "liquid"))]
 fn test_rest_mempool_rbf_reconciliation(use_package: bool) -> Result<()> {
     // Tx A and its RBF replacement B spend the same outpoint. B is inserted
-    // immediately through add_by_txid(s), before the periodic sync can evict A.
+    // immediately through broadcast_raw()/submit_package(), before the periodic
+    // sync can evict A.
     // The insertion must reconcile the conflict instead of exposing both
     // transactions in the local indexes.
     let (rest_handle, rest_addr, mut tester) = common::init_rest_tester().unwrap();
@@ -2560,8 +2561,8 @@ fn test_rest_mempool_rbf_reconciliation(use_package: bool) -> Result<()> {
     // replacement and evicts A node-side; electrs must do the same locally as
     // part of this request, without waiting for tester.sync().
     if use_package {
-        let response = ureq::post(&format!("http://{}/txs/package", rest_addr))
-            .send_json([b_hex])?;
+        let response =
+            ureq::post(&format!("http://{}/txs/package", rest_addr)).send_json([b_hex])?;
         assert_eq!(response.status(), 200);
     } else {
         let response = ureq::post(&format!("http://{}/tx", rest_addr)).send(b_hex)?;

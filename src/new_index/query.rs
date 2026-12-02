@@ -119,17 +119,24 @@ impl Query {
 
     #[trace]
     pub fn broadcast_raw(&self, txhex: &str) -> Result<Txid> {
+        let revision = self.mempool().revision();
         let txid = self.daemon.broadcast_raw(txhex)?;
         // sendrawtransaction also succeeds when a same-txid tx with a different witness is
         // already in the mempool, so the submitted hex may not be the daemon's copy.
-        self.index_broadcast(&[txid], HashMap::new());
+        self.index_broadcast(&[txid], HashMap::new(), revision);
         Ok(txid)
     }
 
     /// Index accepted transactions locally, taking those in `known` as-is and fetching the rest
     /// from the daemon. The daemon already accepted them, so failures are logged, not returned.
-    fn index_broadcast(&self, accepted_txids: &[Txid], known: HashMap<Txid, Transaction>) {
-        if let Err(e) = Mempool::ensure_txs_with(&self.mempool, &self.daemon, accepted_txids, known)
+    fn index_broadcast(
+        &self,
+        accepted_txids: &[Txid],
+        known: HashMap<Txid, Transaction>,
+        revision: u64,
+    ) {
+        if let Err(e) =
+            Mempool::ensure_txs_at(&self.mempool, &self.daemon, accepted_txids, known, revision)
         {
             warn!(
                 "accepted transactions not yet indexed locally, visible after the next mempool sync: {}",
@@ -152,6 +159,7 @@ impl Query {
                 MAX_PACKAGE_TXS
             ))
         );
+        let revision = self.mempool().revision();
         let result = self
             .daemon
             .submit_package(txhex.clone(), maxfeerate, maxburnamount)?;
@@ -160,7 +168,7 @@ impl Query {
         let accepted_txids = result.accepted_txids();
         if !accepted_txids.is_empty() {
             let known = submitted_txs(&txhex, &result.accepted_as_submitted());
-            self.index_broadcast(&accepted_txids, known);
+            self.index_broadcast(&accepted_txids, known, revision);
         }
         Ok(result)
     }

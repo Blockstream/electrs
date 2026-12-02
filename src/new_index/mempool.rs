@@ -24,7 +24,9 @@ use crate::new_index::{
     SpendingInfo, SpendingInput, TxHistoryInfo, Utxo,
 };
 use crate::util::fees::{make_fee_histogram, TxFeeInfo};
-use crate::util::{extract_tx_prevouts, full_hash, get_prev_outpoints, is_spendable, Bytes};
+use crate::util::{
+    extract_tx_prevouts, full_hash, get_prev_outpoints, has_prevout, is_spendable, Bytes,
+};
 
 #[cfg(feature = "liquid")]
 use crate::elements::asset;
@@ -105,9 +107,24 @@ pub enum MempoolSyncStatus {
     FailedToIndex,
 }
 
+/// The outcome of Mempool::fetch_snapshot().
+pub enum SnapshotFetch {
+    /// A diff to apply with Mempool::apply().
+    Ready(MempoolSnapshot),
+    /// Nothing to apply: the local view is already in sync, or the chain tip moved.
+    Done(MempoolSyncStatus),
+}
+
+/// A diff between bitcoind's mempool and the local view, taken at one point in time.
+pub struct MempoolSnapshot {
+    evicted: HashSet<Txid>,
+    fetched: HashMap<Txid, Transaction>,
+}
+
 pub struct Mempool {
     chain: Arc<ChainQuery>,
     config: Arc<Config>,
+    revision: u64,
     txstore: HashMap<Txid, Transaction>,
     feeinfo: HashMap<Txid, TxFeeInfo>,
     // Map txid -> scripthashes touched, to prune efficiently on eviction.
@@ -151,6 +168,7 @@ impl Mempool {
         Mempool {
             chain,
             config,
+            revision: 0,
             txstore: HashMap::new(),
             feeinfo: HashMap::new(),
             tx_scripthashes: HashMap::new(),
@@ -211,6 +229,10 @@ impl Mempool {
                 self.subscription_changes.record(hash);
             }
         }
+    }
+
+    pub(crate) fn revision(&self) -> u64 {
+        self.revision
     }
 
     pub fn lookup_txn(&self, txid: &Txid) -> Option<Transaction> {
@@ -444,90 +466,72 @@ impl Mempool {
         txids: &[Txid],
         known: HashMap<Txid, Transaction>,
     ) -> Result<()> {
-        let unavailable = Self::add_missing(mempool, daemon, txids, known)?;
-        if !unavailable.is_empty() {
-            bail!(
-                "cannot find {} of {} mempool txids first='{}'",
-                unavailable.len(),
-                txids.len(),
-                unavailable[0]
-            );
-        }
-        Ok(())
+        let revision = mempool.read().unwrap_or_else(|e| e.into_inner()).revision();
+        Self::ensure_txs_at(mempool, daemon, txids, known, revision)
     }
 
-    /// Fetch and index the given txids that are not yet in the local mempool, returning the ones
-    /// that could not be fetched. The daemon RPCs run without holding the mempool lock, so they
-    /// never block concurrent readers; the write lock is only taken to insert.
-    fn add_missing(
+    /// Fetch missing transactions without the mempool lock and commit the complete
+    /// submission only if the local view still matches the pre-submission revision.
+    pub(crate) fn ensure_txs_at(
         mempool: &RwLock<Mempool>,
         daemon: &Daemon,
         txids: &[Txid],
         mut known: HashMap<Txid, Transaction>,
-    ) -> Result<Vec<Txid>> {
+        revision: u64,
+    ) -> Result<()> {
         let missing: Vec<Txid> = {
             let mempool = mempool.read().unwrap_or_else(|e| e.into_inner());
-            txids
+            let missing = txids
                 .iter()
                 .copied()
-                .filter(|txid| mempool.txstore.get(txid).is_none())
-                .collect()
+                .filter(|txid| !mempool.txstore.contains_key(txid))
+                .collect::<Vec<_>>();
+            if missing.is_empty() {
+                return Ok(());
+            }
+            ensure!(
+                mempool.revision() == revision,
+                "local mempool changed during submission"
+            );
+            missing
         };
 
         let mut txs_map = HashMap::new();
-        let mut unavailable = Vec::new();
         for txid in missing {
-            if let Some(tx) = known.remove(&txid) {
-                txs_map.insert(txid, tx);
-                continue;
-            }
-            match daemon.getmempooltx(&txid) {
-                Ok(tx) => {
-                    txs_map.insert(txid, tx);
-                }
-                Err(e) => {
-                    warn!("cannot find mempool txid='{}': e='{}'", txid, e);
-                    unavailable.push(txid);
-                }
-            }
+            let tx = match known.remove(&txid) {
+                Some(tx) => tx,
+                None => daemon
+                    .getmempooltx(&txid)
+                    .chain_err(|| format!("cannot fetch submitted mempool tx {}", txid))?,
+            };
+            txs_map.insert(txid, tx);
         }
 
-        if !txs_map.is_empty() {
-            let mut mempool = mempool.write().unwrap_or_else(|e| e.into_inner());
-            // update() may have indexed some of these while we were fetching
-            txs_map.retain(|txid, _| mempool.txstore.get(txid).is_none());
-            if !txs_map.is_empty() {
-                mempool.add_submitted(txs_map)?;
-            }
-        }
-        Ok(unavailable)
+        let mut mempool = mempool.write().unwrap_or_else(|e| e.into_inner());
+        mempool.add_submitted(txs_map, revision)
     }
 
-    /// Add transactions submitted through broadcast_raw()/submit_package().
-    ///
-    /// Unlike the periodic full-snapshot update, manual insertion can race with
-    /// bitcoind removing transactions that the submission replaced. Reconcile
-    /// those conflicts before inserting the submitted transactions locally.
-    fn add_submitted(&mut self, txs_map: HashMap<Txid, Transaction>) -> Result<()> {
-        let conflicts = self.conflicts_and_descendants(&txs_map)?;
-        if !conflicts.is_empty() {
-            debug!(
-                "removing {} conflicting mempool transactions before insertion",
-                conflicts.len()
-            );
-            self.remove(conflicts.iter().collect());
+    fn add_submitted(&mut self, mut txs: HashMap<Txid, Transaction>, revision: u64) -> Result<()> {
+        txs.retain(|txid, _| !self.txstore.contains_key(txid));
+        if txs.is_empty() {
+            return Ok(());
         }
-
-        self.add(txs_map)
+        ensure!(
+            self.revision() == revision,
+            "local mempool changed during submission"
+        );
+        let evicted = self.conflicts_and_descendants(&txs)?;
+        let prevouts = self.resolve_prevouts(&txs, &evicted)?;
+        self.remove(evicted.iter().collect());
+        self.add(txs, &prevouts);
+        Ok(())
     }
 
-    #[trace]
-    fn add(&mut self, txs_map: HashMap<Txid, Transaction>) -> Result<()> {
-        self.delta
-            .with_label_values(&["add"])
-            .observe(txs_map.len() as f64);
-        let _timer = self.latency.with_label_values(&["add"]).start_timer();
-
+    fn resolve_prevouts(
+        &self,
+        txs_map: &HashMap<Txid, Transaction>,
+        evicted: &HashSet<Txid>,
+    ) -> Result<HashMap<OutPoint, TxOut>> {
         let spent_prevouts = get_prev_outpoints(txs_map.values());
 
         // Lookup spent prevouts that were funded within the same `add` batch
@@ -548,7 +552,21 @@ impl Mempool {
 
         // Lookup remaining spent prevouts in mempool & on-chain
         // Fails if any are missing.
-        txos.extend(self.lookup_txos(remain_prevouts)?);
+        txos.extend(self.lookup_surviving_txos(remain_prevouts, evicted)?);
+        Ok(txos)
+    }
+
+    /// Insert a conflict-free batch with its prevouts already resolved. Callers hold
+    /// the write lock and remove evicted transactions before calling this method.
+    #[trace]
+    fn add(&mut self, txs_map: HashMap<Txid, Transaction>, txos: &HashMap<OutPoint, TxOut>) {
+        if txs_map.is_empty() {
+            return;
+        }
+        self.delta
+            .with_label_values(&["add"])
+            .observe(txs_map.len() as f64);
+        let _timer = self.latency.with_label_values(&["add"]).start_timer();
 
         // New children are recorded below. Also invalidate children already indexed
         // against a parent that was confirmed or absent from the local mempool.
@@ -561,7 +579,7 @@ impl Mempool {
             self.txstore.insert(txid, tx);
             let tx = self.txstore.get(&txid).expect("was just added");
 
-            let prevouts = extract_tx_prevouts(&tx, &txos, false);
+            let prevouts = extract_tx_prevouts(tx, txos, false);
             let txid_bytes = full_hash(&txid[..]);
             let mut tx_scripthashes = Vec::with_capacity(tx.input.len() + tx.output.len()); // best-effort capacity hint
 
@@ -633,8 +651,10 @@ impl Mempool {
             }
             self.tx_scripthashes.insert(txid, tx_scripthashes);
             for (i, txi) in tx.input.iter().enumerate() {
-                self.edges.insert(txi.previous_output, (txid, i as u32));
                 self.parent_links.insert((txi.previous_output.txid, txid));
+                if has_prevout(txi) {
+                    self.edges.insert(txi.previous_output, (txid, i as u32));
+                }
             }
 
             // Index issued assets & native asset pegins/pegouts/burns
@@ -648,41 +668,32 @@ impl Mempool {
             );
         }
 
-        Ok(())
+        self.revision += 1;
     }
 
-    fn conflicts_and_descendants(
-        &self,
-        txs_map: &HashMap<Txid, Transaction>,
-    ) -> Result<HashSet<Txid>> {
+    fn conflicts_and_descendants(&self, txs: &HashMap<Txid, Transaction>) -> Result<HashSet<Txid>> {
         let mut incoming_spends = HashMap::new();
-        let mut to_remove = HashSet::new();
-
-        for (txid, tx) in txs_map {
-            for txin in &tx.input {
-                if let Some(other_txid) = incoming_spends.insert(txin.previous_output, *txid) {
-                    if other_txid != *txid {
-                        bail!(
-                            "incoming mempool transactions {} and {} both spend outpoint {}:{}",
-                            other_txid,
-                            txid,
-                            txin.previous_output.txid,
-                            txin.previous_output.vout
-                        );
-                    }
+        let mut evicted = HashSet::new();
+        for (txid, tx) in txs {
+            for input in tx.input.iter().filter(|input| has_prevout(input)) {
+                let prevout = input.previous_output;
+                if let Some(other) = incoming_spends.insert(prevout, *txid) {
+                    ensure!(
+                        other == *txid,
+                        "submitted transactions {} and {} both spend {}",
+                        other,
+                        txid,
+                        prevout
+                    );
                 }
-
-                if let Some((indexed_txid, _)) = self.edges.get(&txin.previous_output) {
-                    if indexed_txid != txid && !txs_map.contains_key(indexed_txid) {
-                        to_remove.insert(*indexed_txid);
+                if let Some(&(indexed, _)) = self.edges.get(&prevout) {
+                    if indexed != *txid {
+                        evicted.insert(indexed);
                     }
                 }
             }
         }
-
-        // Follow spend edges from every output of each conflict to collect the full descendant
-        // closure without scanning the whole mempool.
-        let mut pending = to_remove.iter().copied().collect::<Vec<_>>();
+        let mut pending: Vec<_> = evicted.iter().copied().collect();
         while let Some(txid) = pending.pop() {
             let Some(tx) = self.txstore.get(&txid) else {
                 continue;
@@ -692,15 +703,14 @@ impl Mempool {
                     txid,
                     vout: vout as u32,
                 };
-                if let Some((descendant_txid, _)) = self.edges.get(&outpoint) {
-                    if to_remove.insert(*descendant_txid) {
-                        pending.push(*descendant_txid);
+                if let Some(&(child, _)) = self.edges.get(&outpoint) {
+                    if evicted.insert(child) {
+                        pending.push(child);
                     }
                 }
             }
         }
-
-        Ok(to_remove)
+        Ok(evicted)
     }
 
     /// Look up a local mempool output without chain or daemon IO.
@@ -712,6 +722,14 @@ impl Mempool {
 
     #[trace]
     pub fn lookup_txos(&self, outpoints: BTreeSet<OutPoint>) -> Result<HashMap<OutPoint, TxOut>> {
+        self.lookup_surviving_txos(outpoints, &HashSet::new())
+    }
+
+    fn lookup_surviving_txos(
+        &self,
+        outpoints: BTreeSet<OutPoint>,
+        evicted: &HashSet<Txid>,
+    ) -> Result<HashMap<OutPoint, TxOut>> {
         let _timer = self
             .latency
             .with_label_values(&["lookup_txos"])
@@ -719,12 +737,15 @@ impl Mempool {
 
         // Get the txos available in the mempool, skipping over (and collecting) missing ones
         let (mut txos, remain_outpoints): (HashMap<_, _>, _) =
-            outpoints
-                .into_iter()
-                .partition_map(|outpoint| match self.lookup_txo(&outpoint) {
+            outpoints.into_iter().partition_map(|outpoint| {
+                match (!evicted.contains(&outpoint.txid))
+                    .then(|| self.lookup_txo(&outpoint))
+                    .flatten()
+                {
                     Some(txout) => Either::Left((outpoint, txout)),
                     None => Either::Right(outpoint),
-                });
+                }
+            });
 
         // Get the remaining txos from the chain (fails if any are missing)
         txos.extend(self.chain.lookup_txos(remain_outpoints)?);
@@ -734,8 +755,12 @@ impl Mempool {
 
     /// Remove the transactions whose prevouts cannot be found in the batch, the mempool or the
     /// chain, along with their in-batch descendants, returning the removed txids.
-    fn drop_unresolvable(&self, txs_map: &mut HashMap<Txid, Transaction>) -> Vec<Txid> {
-        let mut dropped: HashSet<Txid> = txs_map
+    fn drop_unresolvable(
+        &self,
+        txs_map: &mut HashMap<Txid, Transaction>,
+        evicted: &HashSet<Txid>,
+    ) -> Vec<Txid> {
+        let dropped: HashSet<Txid> = txs_map
             .iter()
             .filter(|(_, tx)| {
                 let external: BTreeSet<OutPoint> = get_prev_outpoints(std::iter::once(*tx))
@@ -745,33 +770,18 @@ impl Mempool {
                         None => true,
                     })
                     .collect();
-                self.lookup_txos(external).is_err()
+                self.lookup_surviving_txos(external, evicted).is_err()
             })
             .map(|(txid, _)| *txid)
             .collect();
-
-        let mut frontier = dropped.clone();
-        while !frontier.is_empty() {
-            frontier = txs_map
-                .iter()
-                .filter(|(txid, tx)| {
-                    !dropped.contains(*txid)
-                        && tx
-                            .input
-                            .iter()
-                            .any(|txin| frontier.contains(&txin.previous_output.txid))
-                })
-                .map(|(txid, _)| *txid)
-                .collect();
-            dropped.extend(frontier.iter().copied());
-        }
-
-        txs_map.retain(|txid, _| !dropped.contains(txid));
-        dropped.into_iter().collect()
+        drop_with_batch_descendants(txs_map, dropped)
     }
 
     #[trace]
     fn remove(&mut self, to_remove: HashSet<&Txid>) {
+        if to_remove.is_empty() {
+            return;
+        }
         self.delta
             .with_label_values(&["remove"])
             .observe(to_remove.len() as f64);
@@ -796,18 +806,12 @@ impl Mempool {
             }
             prune_history_entries(&mut self.history, &scripthashes, txid);
 
-            for txin in tx.input {
+            for txin in &tx.input {
                 self.parent_links
                     .remove(&(txin.previous_output.txid, **txid));
-                // Don't assert here: conflicting (RBF) spends can transiently
-                // coexist in the local view. update() itself is safe (evictions
-                // are applied before additions, diffed against one consistent
-                // bitcoind snapshot), but Query::broadcast_raw()/submit_package()
-                // inject transactions via ensure_tx(s) outside the sync loop -
-                // broadcasting a replacement while the original is still indexed
-                // makes the later add() clobber the original's `edges` entry.
-                // Evicting the original then finds its entry gone or foreign.
-                // Recoverable bookkeeping noise, not a reason to crash.
+            }
+            for txin in tx.input.iter().filter(|input| has_prevout(input)) {
+                // Preserve ownership checks in case local edge bookkeeping is incomplete.
                 match self.edges.entry(txin.previous_output) {
                     Entry::Occupied(entry) if entry.get().0 == **txid => {
                         entry.remove();
@@ -842,6 +846,7 @@ impl Mempool {
             &mut self.asset_history,
             &mut self.asset_issuance,
         );
+        self.revision += 1;
     }
 
     #[cfg(feature = "liquid")]
@@ -863,27 +868,40 @@ impl Mempool {
         daemon: &Daemon,
         tip: &BlockHash,
     ) -> Result<MempoolSyncStatus> {
-        let (_timer, count) = {
+        let _timer = {
             let mempool = mempool.read().unwrap();
-            let timer = mempool.latency.with_label_values(&["update"]).start_timer();
-            (timer, mempool.count.clone())
+            mempool.latency.with_label_values(&["update"]).start_timer()
+        };
+        Ok(match Self::fetch_snapshot(mempool, daemon, tip)? {
+            SnapshotFetch::Ready(snapshot) => Self::apply(mempool, snapshot),
+            SnapshotFetch::Done(status) => status,
+        })
+    }
+
+    /// Diff bitcoind's mempool against the local view and fetch the missing transactions, without
+    /// holding the mempool lock across daemon RPCs. The result is applied with apply(); update()
+    /// does both. They are separate so tests can interleave local submissions between them.
+    pub fn fetch_snapshot(
+        mempool: &RwLock<Mempool>,
+        daemon: &Daemon,
+        tip: &BlockHash,
+    ) -> Result<SnapshotFetch> {
+        // Capture the local view before the daemon snapshot. Transactions indexed locally after
+        // this point (by broadcast_raw()/submit_package()) are never in `evicted_txids`, and
+        // apply_snapshot() revalidates the rest against the state current at apply time.
+        let (count, indexed_txids) = {
+            let mempool = mempool.read().unwrap();
+            (mempool.count.clone(), mempool.txids_set())
         };
 
-        // Get bitcoind's current list of mempool txids
         let bitcoind_txids = daemon
             .getmempooltxids()
             .chain_err(|| "failed to update mempool from daemon")?;
 
-        // Get the list of mempool txids in the local mempool view
-        let indexed_txids = mempool.read().unwrap().txids_set();
-
-        // Remove evicted mempool transactions from the local mempool view
         let evicted_txids = indexed_txids
             .difference(&bitcoind_txids)
+            .copied()
             .collect::<HashSet<_>>();
-        if !evicted_txids.is_empty() {
-            mempool.write().unwrap().remove(evicted_txids);
-        } // avoids acquiring a lock when there are no evictions
 
         // Find transactions available in bitcoind's mempool but not indexed locally
         let new_txids = bitcoind_txids
@@ -906,18 +924,19 @@ impl Mempool {
             .with_label_values(&["missing_txs"])
             .set(new_txids.len() as f64);
 
-        if new_txids.is_empty() {
-            return Ok(MempoolSyncStatus::Synced);
-        }
-
-        // Fetch missing transactions from bitcoind
-        let mut fetched_txs = daemon.gettransactions_available(&new_txids)?;
-
-        // Abort if the chain tip moved while fetching transactions
-        if daemon.getbestblockhash()? != *tip {
-            warn!("chain tip moved while updating mempool");
-            return Ok(MempoolSyncStatus::TipMoved);
-        }
+        let mut fetched_txs = if new_txids.is_empty() {
+            if evicted_txids.is_empty() {
+                return Ok(SnapshotFetch::Done(MempoolSyncStatus::Synced));
+            }
+            HashMap::new()
+        } else {
+            let fetched = daemon.gettransactions_available(&new_txids)?;
+            if daemon.getbestblockhash()? != *tip {
+                warn!("chain tip moved while updating mempool");
+                return Ok(SnapshotFetch::Done(MempoolSyncStatus::TipMoved));
+            }
+            fetched
+        };
 
         // Find which transactions were requested but are no longer available in bitcoind's mempool,
         // typically due to Replace-By-Fee (or mempool eviction for some other reason) taking place
@@ -948,6 +967,7 @@ impl Mempool {
                 let parent_was_replaced = tx
                     .input
                     .iter()
+                    .filter(|input| has_prevout(input))
                     .any(|txin| replaced_txids.contains(&txin.previous_output.txid));
                 if parent_was_replaced {
                     descendants_txids.insert(*txid);
@@ -961,48 +981,114 @@ impl Mempool {
             replaced_txids = descendants_txids;
         }
 
-        // Add fetched transactions to our view of the mempool
-        trace!("indexing {} new mempool transactions", fetched_txs.len());
-        let mut status = MempoolSyncStatus::Synced;
-        if !fetched_txs.is_empty() {
-            let fetched_txs_len = fetched_txs.len();
-            let mut mempool = mempool.write().unwrap();
+        Ok(SnapshotFetch::Ready(MempoolSnapshot {
+            evicted: evicted_txids,
+            fetched: fetched_txs,
+        }))
+    }
 
-            // Query::broadcast_raw()/submit_package() may have indexed some of these via
-            // ensure_tx(s) since the snapshot above; adding them twice would duplicate
-            // their history and recent entries.
-            fetched_txs.retain(|txid, _| mempool.txstore.get(txid).is_none());
-            if !fetched_txs.is_empty() {
-                if let Err(e) = mempool.add(fetched_txs.clone()) {
-                    let unresolvable = mempool.drop_unresolvable(&mut fetched_txs);
-                    warn!(
-                        "failed adding {} fetched txs, skipping {} with unresolvable prevouts until next cycle: {}",
-                        fetched_txs_len,
-                        unresolvable.len(),
-                        e.display_chain()
-                    );
-                    mempool.sync_failed_to_index.inc();
-                    if unresolvable.is_empty() || mempool.add(fetched_txs).is_err() {
-                        return Ok(MempoolSyncStatus::FailedToIndex);
-                    }
-                    status = MempoolSyncStatus::FailedToIndex;
-                }
-            }
+    /// Apply a snapshot from fetch_snapshot() under the write lock.
+    pub fn apply(mempool: &RwLock<Mempool>, snapshot: MempoolSnapshot) -> MempoolSyncStatus {
+        let mut mempool = mempool.write().unwrap();
+        mempool.apply_snapshot(snapshot.evicted, snapshot.fetched)
+    }
 
-            count
-                .with_label_values(&["txs"])
-                .set(mempool.txstore.len() as f64);
+    /// Apply one daemon snapshot under the write lock. Local submissions may have changed the
+    /// view since the snapshot was taken, and they are newer than it, so they win: evictions
+    /// they already performed are skipped, and fetched transactions that conflict with a spend
+    /// that survives this apply are deferred to the next cycle along with their in-batch
+    /// descendants. All lookups happen before any index is mutated.
+    fn apply_snapshot(
+        &mut self,
+        mut evicted: HashSet<Txid>,
+        mut fetched: HashMap<Txid, Transaction>,
+    ) -> MempoolSyncStatus {
+        evicted.retain(|txid| self.txstore.contains_key(txid));
+        fetched.retain(|txid, _| !self.txstore.contains_key(txid));
 
-            // Update cached backlog stats (if expired)
-            if mempool.backlog_stats.1.elapsed() > Duration::from_secs(BACKLOG_STATS_TTL) {
-                mempool.update_backlog_stats();
-            }
+        let conflicting: HashSet<Txid> = fetched
+            .iter()
+            .filter(|(_, tx)| {
+                tx.input
+                    .iter()
+                    .filter(|input| has_prevout(input))
+                    .any(|txin| {
+                        self.edges
+                            .get(&txin.previous_output)
+                            .is_some_and(|(spender, _)| !evicted.contains(spender))
+                    })
+            })
+            .map(|(txid, _)| *txid)
+            .collect();
+        if !conflicting.is_empty() {
+            let deferred = drop_with_batch_descendants(&mut fetched, conflicting);
+            debug!(
+                "deferring {} fetched txs that conflict with newer local transactions",
+                deferred.len()
+            );
         }
 
+        let mut status = MempoolSyncStatus::Synced;
+        let prevouts = match self.resolve_prevouts(&fetched, &evicted) {
+            Ok(prevouts) => Some(prevouts),
+            Err(err) => {
+                let fetched_count = fetched.len();
+                let dropped = self.drop_unresolvable(&mut fetched, &evicted);
+                warn!(
+                    "failed adding {} fetched txs, skipping {} with unresolvable prevouts until next cycle: {}",
+                    fetched_count,
+                    dropped.len(),
+                    err.display_chain()
+                );
+                self.sync_failed_to_index.inc();
+                status = MempoolSyncStatus::FailedToIndex;
+                if dropped.is_empty() {
+                    None
+                } else {
+                    self.resolve_prevouts(&fetched, &evicted).ok()
+                }
+            }
+        };
+        self.remove(evicted.iter().collect());
+        if let Some(prevouts) = prevouts {
+            self.add(fetched, &prevouts);
+        }
+        self.count
+            .with_label_values(&["txs"])
+            .set(self.txstore.len() as f64);
+        if self.backlog_stats.1.elapsed() > Duration::from_secs(BACKLOG_STATS_TTL) {
+            self.update_backlog_stats();
+        }
         trace!("mempool update finished status={:?}", status);
-
-        Ok(status)
+        status
     }
+}
+
+/// Remove `roots` and every transaction in `txs_map` that descends from them, returning the
+/// removed txids.
+fn drop_with_batch_descendants(
+    txs_map: &mut HashMap<Txid, Transaction>,
+    roots: HashSet<Txid>,
+) -> Vec<Txid> {
+    let mut dropped = roots;
+    let mut frontier = dropped.clone();
+    while !frontier.is_empty() {
+        frontier = txs_map
+            .iter()
+            .filter(|(txid, tx)| {
+                !dropped.contains(*txid)
+                    && tx
+                        .input
+                        .iter()
+                        .filter(|input| has_prevout(input))
+                        .any(|txin| frontier.contains(&txin.previous_output.txid))
+            })
+            .map(|(txid, _)| *txid)
+            .collect();
+        dropped.extend(frontier.iter().copied());
+    }
+    txs_map.retain(|txid, _| !dropped.contains(txid));
+    dropped.into_iter().collect()
 }
 
 fn prune_history_entries(

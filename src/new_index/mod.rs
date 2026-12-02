@@ -10,7 +10,7 @@ pub mod zmq;
 
 pub use self::db::{DBRow, DB};
 pub use self::fetch::{BlockEntry, FetchFrom};
-pub use self::mempool::{Mempool, MempoolSyncStatus};
+pub use self::mempool::{Mempool, MempoolSnapshot, MempoolSyncStatus, SnapshotFetch};
 #[cfg(feature = "liquid")]
 pub use self::query::{AssetLookup, AssetRegistryStatus};
 pub use self::query::{Query, MAX_PACKAGE_TXS};
