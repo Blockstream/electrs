@@ -22,6 +22,7 @@ use elements::{
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::convert::TryInto;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock, RwLockReadGuard};
 
 use crate::config::Config;
@@ -64,6 +65,15 @@ pub struct Store {
     added_blockhashes: RwLock<HashSet<BlockHash>>,
     indexed_blockhashes: RwLock<HashSet<BlockHash>>,
     indexed_headers: RwLock<HeaderList>,
+    history_revision: AtomicU64,
+}
+
+struct HistoryUpdate<'a>(&'a AtomicU64);
+
+impl Drop for HistoryUpdate<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_add(1, Ordering::Release);
+    }
 }
 
 impl Store {
@@ -107,6 +117,7 @@ impl Store {
             added_blockhashes: RwLock::new(added_blockhashes),
             indexed_blockhashes: RwLock::new(indexed_blockhashes),
             indexed_headers: RwLock::new(headers),
+            history_revision: AtomicU64::new(0),
         }
     }
 
@@ -207,6 +218,7 @@ impl Store {
             added_blockhashes: RwLock::new(added_blockhashes),
             indexed_blockhashes: RwLock::new(indexed_blockhashes),
             indexed_headers: RwLock::new(headers),
+            history_revision: AtomicU64::new(0),
         }
     }
 }
@@ -456,6 +468,13 @@ impl Indexer {
         if self.stale_cleanup_failing() && !self.cleanup_retry.due(&tip) {
             return Ok(*self.store.headers().tip());
         }
+        // Electrum can read history while blocks are being indexed or undone. An
+        // odd revision marks that interval. Even a reorg back to the previous tip
+        // must invalidate subscription snapshots taken before or during the update.
+        let store = Arc::clone(&self.store);
+        store.history_revision.fetch_add(1, Ordering::AcqRel);
+        let _history_update = HistoryUpdate(&store.history_revision);
+
         // Stale history must be removed before replacement blocks reuse its heights, so a
         // failure stops this update. Retry next cycle rather than exiting: a restart
         // cannot clear a block bitcoind no longer serves.
@@ -1400,6 +1419,10 @@ impl ChainQuery {
 
     pub fn best_hash(&self) -> BlockHash {
         *self.store.indexed_headers.read().unwrap().tip()
+    }
+
+    pub(crate) fn history_revision(&self) -> u64 {
+        self.store.history_revision.load(Ordering::Acquire)
     }
 
     pub fn best_header(&self) -> HeaderEntry {

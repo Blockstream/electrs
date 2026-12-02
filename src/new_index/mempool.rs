@@ -1,4 +1,5 @@
 use arraydeque::{ArrayDeque, Wrapping};
+use bitcoin::hashes::Hash as _;
 use error_chain::ChainedError;
 use itertools::{Either, Itertools};
 
@@ -8,7 +9,7 @@ use electrs_macros::trace;
 #[cfg(feature = "liquid")]
 use elements::{encode::serialize, AssetId};
 
-use std::collections::{hash_map::Entry, BTreeSet, HashMap, HashSet};
+use std::collections::{hash_map::Entry, BTreeSet, HashMap, HashSet, VecDeque};
 use std::iter::FromIterator;
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
@@ -30,6 +31,72 @@ use crate::elements::asset;
 
 const RECENT_TXS_SIZE: usize = 10;
 const BACKLOG_STATS_TTL: u64 = 10;
+const SUBSCRIPTION_CHANGE_LIMIT: usize = 100_000;
+
+#[derive(Default)]
+struct SubscriptionChanges {
+    cursor: u64,
+    hashes: VecDeque<FullHash>,
+    latest: HashMap<FullHash, u64>,
+}
+
+impl SubscriptionChanges {
+    fn floor(&self) -> u64 {
+        self.cursor - self.hashes.len() as u64
+    }
+
+    fn record(&mut self, hash: FullHash) {
+        if self.hashes.len() == SUBSCRIPTION_CHANGE_LIMIT {
+            let oldest_cursor = self.floor() + 1;
+            let oldest = self.hashes.pop_front().unwrap();
+            if self.latest.get(&oldest) == Some(&oldest_cursor) {
+                self.latest.remove(&oldest);
+            }
+        }
+        self.cursor += 1;
+        self.hashes.push_back(hash);
+        self.latest.insert(hash, self.cursor);
+    }
+
+    fn since(&self, cursor: u64) -> Option<SubscriptionDelta<'_>> {
+        (self.floor()..=self.cursor)
+            .contains(&cursor)
+            .then_some(SubscriptionDelta {
+                changes: self,
+                cursor,
+            })
+    }
+}
+
+pub(crate) struct SubscriptionDelta<'a> {
+    changes: &'a SubscriptionChanges,
+    cursor: u64,
+}
+
+impl SubscriptionDelta<'_> {
+    pub(crate) fn len(&self) -> usize {
+        (self.changes.cursor - self.cursor) as usize
+    }
+
+    pub(crate) fn contains(&self, hash: &FullHash) -> bool {
+        self.changes
+            .latest
+            .get(hash)
+            .is_some_and(|&epoch| epoch > self.cursor)
+    }
+
+    pub(crate) fn hashes(&self) -> impl Iterator<Item = FullHash> + '_ {
+        let start = self.changes.hashes.len() - self.len();
+        self.changes
+            .hashes
+            .range(start..)
+            .enumerate()
+            .filter_map(move |(index, hash)| {
+                let epoch = self.cursor + index as u64 + 1;
+                (self.changes.latest.get(hash) == Some(&epoch)).then_some(*hash)
+            })
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MempoolSyncStatus {
@@ -45,15 +112,10 @@ pub struct Mempool {
     feeinfo: HashMap<Txid, TxFeeInfo>,
     // Map txid -> scripthashes touched, to prune efficiently on eviction.
     tx_scripthashes: HashMap<Txid, Vec<FullHash>>,
-    // Delta tracking for electrum subscription updates: scripthash -> the epoch at
-    // which a mempool add/removal last touched it. Connections snapshot the epoch
-    // each periodic tick and only re-check scripthashes touched since their last
-    // tick instead of every subscription (O(touched) vs O(subscribed)).
-    touched: HashMap<FullHash, u64>,
-    touched_epoch: u64,
-    // Entries older than this epoch have been pruned; ticks whose snapshot predates
-    // it must fall back to a full scan for correctness.
-    touched_floor: u64,
+    subscription_changes: SubscriptionChanges,
+    // All (input parent, child) pairs, including conflicting spenders. An Electrum
+    // status can change when a parent enters or leaves even if its child stays.
+    parent_links: BTreeSet<(Txid, Txid)>,
     history: HashMap<FullHash, Vec<TxHistoryInfo>>, // ScriptHash -> {history_entries}
     edges: HashMap<OutPoint, (Txid, u32)>,          // OutPoint -> (spending_txid, spending_vin)
     recent: ArrayDeque<TxOverview, RECENT_TXS_SIZE, Wrapping>, // The N most recent txs to enter the mempool
@@ -92,9 +154,8 @@ impl Mempool {
             txstore: HashMap::new(),
             feeinfo: HashMap::new(),
             tx_scripthashes: HashMap::new(),
-            touched: HashMap::new(),
-            touched_epoch: 0,
-            touched_floor: 0,
+            subscription_changes: SubscriptionChanges::default(),
+            parent_links: BTreeSet::new(),
             history: HashMap::new(),
             edges: HashMap::new(),
             recent: ArrayDeque::new(),
@@ -130,6 +191,26 @@ impl Mempool {
 
     pub fn network(&self) -> Network {
         self.config.network_type
+    }
+
+    pub(crate) fn subscription_cursor(&self) -> u64 {
+        self.subscription_changes.cursor
+    }
+
+    pub(crate) fn subscription_changes_since(&self, cursor: u64) -> Option<SubscriptionDelta<'_>> {
+        self.subscription_changes.since(cursor)
+    }
+
+    fn record_child_changes(&mut self, parent: Txid) {
+        for (_, child) in self
+            .parent_links
+            .range((parent, Txid::all_zeros())..)
+            .take_while(|(p, _)| *p == parent)
+        {
+            for &hash in &self.tx_scripthashes[child] {
+                self.subscription_changes.record(hash);
+            }
+        }
     }
 
     pub fn lookup_txn(&self, txid: &Txid) -> Option<Transaction> {
@@ -424,15 +505,6 @@ impl Mempool {
 
     #[trace]
     fn add(&mut self, txs_map: HashMap<Txid, Transaction>) -> Result<()> {
-        self.touched_epoch += 1;
-        // Bound the touched-tracking map: entries older than ~720 epochs (roughly an
-        // hour of 5s ticks) cannot matter to any connection that ticks regularly;
-        // ticks whose snapshot predates the floor fall back to a full scan.
-        if self.touched.len() > 200_000 {
-            let floor = self.touched_epoch.saturating_sub(720);
-            self.touched.retain(|_, e| *e >= floor);
-            self.touched_floor = floor;
-        }
         self.delta
             .with_label_values(&["add"])
             .observe(txs_map.len() as f64);
@@ -459,6 +531,12 @@ impl Mempool {
         // Lookup remaining spent prevouts in mempool & on-chain
         // Fails if any are missing.
         txos.extend(self.lookup_txos(remain_prevouts)?);
+
+        // New children are recorded below. Also invalidate children already indexed
+        // against a parent that was confirmed or absent from the local mempool.
+        for &txid in txs_map.keys() {
+            self.record_child_changes(txid);
+        }
 
         // Add to txstore and indexes
         for (txid, tx) in txs_map {
@@ -532,12 +610,13 @@ impl Mempool {
             }
             tx_scripthashes.sort_unstable();
             tx_scripthashes.dedup();
-            for sh in &tx_scripthashes {
-                self.touched.insert(*sh, self.touched_epoch);
+            for &hash in &tx_scripthashes {
+                self.subscription_changes.record(hash);
             }
             self.tx_scripthashes.insert(txid, tx_scripthashes);
             for (i, txi) in tx.input.iter().enumerate() {
                 self.edges.insert(txi.previous_output, (txid, i as u32));
+                self.parent_links.insert((txi.previous_output.txid, txid));
             }
 
             // Index issued assets & native asset pegins/pegouts/burns
@@ -622,34 +701,11 @@ impl Mempool {
     }
 
     #[trace]
-    /// Current touched-epoch; bumped on every mempool add/removal batch.
-    pub fn touched_epoch(&self) -> u64 {
-        self.touched_epoch
-    }
-
-    /// Scripthashes touched strictly after `since`, or `None` when `since` predates
-    /// the pruning floor (caller must fall back to a full scan). Also prunes the
-    /// tracking map when it grows large: entries older than ~720 epochs (roughly an
-    /// hour of 5s ticks) cannot matter to any live connection that ticks regularly.
-    pub fn touched_since(&self, since: u64) -> Option<HashSet<FullHash>> {
-        if since < self.touched_floor {
-            return None;
-        }
-        Some(
-            self.touched
-                .iter()
-                .filter(|(_, e)| **e > since)
-                .map(|(sh, _)| *sh)
-                .collect(),
-        )
-    }
-
     fn remove(&mut self, to_remove: HashSet<&Txid>) {
         self.delta
             .with_label_values(&["remove"])
             .observe(to_remove.len() as f64);
         let _timer = self.latency.with_label_values(&["remove"]).start_timer();
-        self.touched_epoch += 1;
 
         for txid in &to_remove {
             let tx = self
@@ -665,12 +721,14 @@ impl Mempool {
                 .tx_scripthashes
                 .remove(*txid)
                 .unwrap_or_else(|| panic!("missing tx_scripthashes for {}", txid));
-            for sh in &scripthashes {
-                self.touched.insert(*sh, self.touched_epoch);
+            for &hash in &scripthashes {
+                self.subscription_changes.record(hash);
             }
             prune_history_entries(&mut self.history, &scripthashes, txid);
 
             for txin in tx.input {
+                self.parent_links
+                    .remove(&(txin.previous_output.txid, **txid));
                 // Don't assert here: conflicting (RBF) spends can transiently
                 // coexist in the local view. update() itself is safe (evictions
                 // are applied before additions, diffed against one consistent
@@ -701,6 +759,11 @@ impl Mempool {
                     }
                 }
             }
+        }
+        // Children removed in this batch were already recorded. The remaining
+        // links identify children whose unconfirmed-parent status may change.
+        for txid in &to_remove {
+            self.record_child_changes(**txid);
         }
 
         #[cfg(feature = "liquid")]
@@ -929,5 +992,56 @@ impl BacklogStats {
             total_fee,
             fee_histogram: make_fee_histogram(fees.iter().copied().collect()),
         }
+    }
+}
+
+#[cfg(test)]
+mod subscription_tests {
+    use super::{SubscriptionChanges, SUBSCRIPTION_CHANGE_LIMIT};
+
+    #[test]
+    fn changes_after_a_snapshot_are_reported_once_per_script() {
+        let mut changes = SubscriptionChanges::default();
+        let first = [1; 32];
+        let second = [2; 32];
+        changes.record(first);
+        let snapshot = changes.cursor;
+        changes.record(second);
+        changes.record(first);
+        changes.record(first);
+
+        let delta = changes.since(snapshot).unwrap();
+        assert_eq!(delta.len(), 3);
+        assert_eq!(delta.hashes().collect::<Vec<_>>(), vec![second, first]);
+        assert!(delta.contains(&first));
+        assert!(!delta.contains(&[3; 32]));
+        assert!(changes
+            .since(changes.cursor)
+            .unwrap()
+            .hashes()
+            .next()
+            .is_none());
+    }
+
+    #[test]
+    fn changes_are_bounded_and_a_stale_cursor_requires_a_full_scan() {
+        let mut changes = SubscriptionChanges::default();
+        let repeated = [1; 32];
+        let expired = [2; 32];
+        let other = [3; 32];
+        changes.record(repeated);
+        changes.record(expired);
+        changes.record(repeated);
+        for _ in 1..SUBSCRIPTION_CHANGE_LIMIT {
+            changes.record(other);
+        }
+
+        assert_eq!(changes.hashes.len(), SUBSCRIPTION_CHANGE_LIMIT);
+        assert_eq!(changes.latest.len(), 2);
+        assert!(changes.since(1).is_none());
+        assert!(changes.since(changes.cursor + 1).is_none());
+        let delta = changes.since(2).unwrap();
+        assert!(!delta.contains(&expired));
+        assert_eq!(delta.hashes().collect::<Vec<_>>(), vec![repeated, other]);
     }
 }

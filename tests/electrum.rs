@@ -299,6 +299,241 @@ fn test_electrum_subscription_notifications() -> Result<()> {
     Ok(())
 }
 
+#[cfg(not(feature = "liquid"))]
+fn subscribe_raw(stream: &mut TcpStream, addr: &Address) -> (String, serde_json::Value) {
+    use bitcoin::hashes::{sha256, Hash};
+    use bitcoin::hex::DisplayHex;
+
+    let mut hash = sha256::Hash::hash(addr.script_pubkey().as_bytes()).to_byte_array();
+    hash.reverse();
+    let hash = hash.to_lower_hex_string();
+    let reply = write_and_read(
+        stream,
+        &json!({
+            "jsonrpc": "2.0", "id": 1,
+            "method": "blockchain.scripthash.subscribe", "params": [&hash],
+        })
+        .to_string(),
+    );
+    let reply: serde_json::Value = serde_json::from_str(&reply).unwrap();
+    assert_eq!(reply["id"], 1);
+    (hash, reply.get("result").unwrap().clone())
+}
+
+#[cfg(not(feature = "liquid"))]
+fn tx_status(txid: Txid, height: i64) -> String {
+    use bitcoin::hashes::{sha256, Hash};
+    use bitcoin::hex::DisplayHex;
+
+    sha256::Hash::hash(format!("{}:{}:", txid, height).as_bytes())
+        .to_byte_array()
+        .to_lower_hex_string()
+}
+
+#[cfg(not(feature = "liquid"))]
+fn read_script_notification(stream: &mut TcpStream) -> (String, serde_json::Value) {
+    let note: serde_json::Value = serde_json::from_str(&read_line(stream)).unwrap();
+    assert_eq!(note["method"], "blockchain.scripthash.subscribe");
+    (
+        note["params"][0].as_str().unwrap().to_owned(),
+        note["params"][1].clone(),
+    )
+}
+
+#[cfg(not(feature = "liquid"))]
+#[test]
+fn test_electrum_subscription_block_without_header_subscription() -> Result<()> {
+    let (server, addr, mut tester) = common::init_electrum_tester()?;
+    let mut stream = TcpStream::connect(addr).unwrap();
+    stream.set_read_timeout(Some(std::time::Duration::from_secs(10)))?;
+    let target = tester.newaddress()?;
+    // The wallet must not spend the sentinel output when funding the target.
+    let sentinel = Address::p2wsh(bitcoin::Script::from_bytes(&[0x51]), Network::Regtest);
+    let (target_hash, status) = subscribe_raw(&mut stream, &target);
+    assert!(status.is_null());
+    let (sentinel_hash, status) = subscribe_raw(&mut stream, &sentinel);
+    assert!(status.is_null());
+
+    // A notification on the same connection proves it processed its first tick.
+    let sentinel_txid: Txid = tester
+        .node_client()
+        .call("sendtoaddress", &[json!(sentinel.to_string()), json!(0.1)])?;
+    tester.sync_mempool()?;
+    server.notify();
+    assert_eq!(
+        read_script_notification(&mut stream),
+        (sentinel_hash.clone(), json!(tx_status(sentinel_txid, 0)))
+    );
+
+    // Mine the target without syncing it into the local mempool.
+    let miner = tester.newaddress()?.to_string();
+    let target_txid: Txid = tester
+        .node_client()
+        .call("sendtoaddress", &[json!(target.to_string()), json!(0.1)])?;
+    let block: serde_json::Value = tester.node_client().call(
+        "generateblock",
+        &[json!(&miner), json!([sentinel_txid, target_txid])],
+    )?;
+    tester.sync()?;
+    let height = tester.get_block_count()?;
+    server.notify();
+    let notes: std::collections::HashMap<_, _> = (0..2)
+        .map(|_| read_script_notification(&mut stream))
+        .collect();
+    assert_eq!(
+        notes[&target_hash],
+        json!(tx_status(target_txid, height as i64))
+    );
+    assert_eq!(
+        notes[&sentinel_hash],
+        json!(tx_status(sentinel_txid, height as i64))
+    );
+
+    // A competing tip at the same height still forces a scan.
+    let _: serde_json::Value = tester
+        .node_client()
+        .call("invalidateblock", &[block["hash"].clone()])?;
+    let replacement: serde_json::Value = tester
+        .node_client()
+        .call("generateblock", &[json!(miner), json!([sentinel_txid])])?;
+    assert_ne!(block["hash"], replacement["hash"]);
+    tester.sync()?;
+    assert_eq!(tester.get_block_count()?, height);
+    server.notify();
+    assert_eq!(
+        read_script_notification(&mut stream),
+        (target_hash, json!(tx_status(target_txid, 0)))
+    );
+    Ok(())
+}
+
+#[cfg(not(feature = "liquid"))]
+#[test]
+fn test_electrum_subscription_parent_confirms_before_mempool_sync() -> Result<()> {
+    let (server, addr, mut tester) = common::init_electrum_tester()?;
+    let mut stream = TcpStream::connect(addr).unwrap();
+    stream.set_read_timeout(Some(std::time::Duration::from_secs(10)))?;
+    let parent_addr = tester.newaddress()?;
+    let child_addr = tester.newaddress()?;
+    let parent = tester.send(&parent_addr, "0.1 BTC".parse().unwrap())?;
+    let (parent_hash, _) = subscribe_raw(&mut stream, &parent_addr);
+    let (child_hash, status) = subscribe_raw(&mut stream, &child_addr);
+    assert!(status.is_null());
+
+    let vout = tester
+        .get_raw_transaction(parent)?
+        .output
+        .iter()
+        .position(|output| output.script_pubkey == parent_addr.script_pubkey())
+        .unwrap();
+    let client = tester.node_client();
+    let raw: String = client.call(
+        "createrawtransaction",
+        &[
+            json!([{"txid": parent, "vout": vout}]),
+            json!({(child_addr.to_string()): 0.0999}),
+        ],
+    )?;
+    let signed: serde_json::Value = client.call("signrawtransactionwithwallet", &[json!(raw)])?;
+    assert_eq!(signed["complete"], true);
+    let child: Txid = client.call("sendrawtransaction", &[signed["hex"].clone()])?;
+    tester.sync_mempool()?;
+    server.notify();
+    let notes: std::collections::HashMap<_, _> = (0..2)
+        .map(|_| read_script_notification(&mut stream))
+        .collect();
+    assert_eq!(notes[&child_hash], json!(tx_status(child, -1)));
+    assert!(notes.contains_key(&parent_hash));
+
+    let miner = tester.newaddress()?;
+    let _: serde_json::Value = tester.node_client().call(
+        "generateblock",
+        &[json!(miner.to_string()), json!([parent.to_string()])],
+    )?;
+    tester.sync_chain()?;
+    assert!(tester.query().has_unconfirmed_parents(&child));
+    server.notify();
+    // The parent changes on the tip scan, while the child still has height -1.
+    assert_eq!(read_script_notification(&mut stream).0, parent_hash);
+
+    // The parent now leaves the local mempool at the tip this connection has seen.
+    tester.sync_mempool()?;
+    assert!(!tester.query().has_unconfirmed_parents(&child));
+    server.notify();
+    let notes: std::collections::HashMap<_, _> = (0..2)
+        .map(|_| read_script_notification(&mut stream))
+        .collect();
+    assert_eq!(notes[&child_hash], json!(tx_status(child, 0)));
+    assert!(notes.contains_key(&parent_hash));
+    Ok(())
+}
+
+#[cfg(not(feature = "liquid"))]
+#[test]
+fn test_electrum_subscription_mempool_updates_skip_untouched_history() -> Result<()> {
+    let (server, addr, mut tester) = common::init_electrum_tester()?;
+    // Give the wallet mature coins for the fee bump and a second payment.
+    tester.mine()?;
+    tester.mine()?;
+    let mut stream = TcpStream::connect(addr).unwrap();
+    stream.set_read_timeout(Some(std::time::Duration::from_secs(10)))?;
+    // Keep the second wallet payment from spending the first recipient's output.
+    let first = Address::p2wsh(bitcoin::Script::from_bytes(&[0x51]), Network::Regtest);
+    let second = tester.newaddress()?;
+    let (first_hash, _) = subscribe_raw(&mut stream, &first);
+    let (second_hash, _) = subscribe_raw(&mut stream, &second);
+    subscribe_raw(&mut stream, &tester.newaddress()?);
+
+    let client = tester.node_client();
+    let original: Txid = client.call(
+        "sendtoaddress",
+        &[
+            json!(first.to_string()),
+            json!(0.1),
+            json!(null),
+            json!(null),
+            json!(false),
+            json!(true),
+        ],
+    )?;
+    tester.sync_mempool()?;
+    server.notify();
+    assert_eq!(
+        read_script_notification(&mut stream),
+        (first_hash.clone(), json!(tx_status(original, 0)))
+    );
+
+    let bumped: serde_json::Value = client.call("bumpfee", &[json!(original)])?;
+    let replacement = serde_json::from_value::<Txid>(bumped["txid"].clone()).unwrap();
+    tester.sync_mempool()?;
+    assert!(tester
+        .mempool()
+        .read()
+        .unwrap()
+        .lookup_txn(&original)
+        .is_none());
+    let second_tx: Txid = client.call("sendtoaddress", &[json!(second.to_string()), json!(0.1)])?;
+    tester.sync_mempool()?;
+
+    // The two syncs precede a single tick. Only the affected subscriptions
+    // should read history, and each should do so once.
+    let history_reads = || tester.histogram_count("mempool_latency", "part", "history_txids");
+    let before = history_reads();
+    server.notify();
+    let notes: std::collections::HashMap<_, _> = (0..2)
+        .map(|_| read_script_notification(&mut stream))
+        .collect();
+    let height = if tester.query().has_unconfirmed_parents(&second_tx) {
+        -1
+    } else {
+        0
+    };
+    assert_eq!(notes[&first_hash], json!(tx_status(replacement, 0)));
+    assert_eq!(notes[&second_hash], json!(tx_status(second_tx, height)));
+    assert_eq!(history_reads() - before, 2);
+    Ok(())
+}
+
 /// Test the Electrum RPC server using a raw TCP socket
 #[cfg_attr(not(feature = "liquid"), test)]
 #[cfg_attr(feature = "liquid", allow(dead_code))]
@@ -1056,145 +1291,4 @@ fn read_line(stream: &mut TcpStream) -> String {
         }
     }
     std::str::from_utf8(&result).unwrap().to_string()
-}
-
-/// Read one line, or None if nothing arrives within `timeout`
-#[cfg(not(feature = "liquid"))]
-fn read_line_within(stream: &mut TcpStream, timeout: std::time::Duration) -> Option<String> {
-    stream.set_read_timeout(Some(timeout)).unwrap();
-    let mut result = vec![];
-    loop {
-        let mut buf = [0u8];
-        match stream.read_exact(&mut buf) {
-            Ok(()) if buf[0] == b'\n' => break,
-            Ok(()) => result.push(buf[0]),
-            Err(e)
-                if result.is_empty()
-                    && matches!(
-                        e.kind(),
-                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                    ) =>
-            {
-                return None
-            }
-            Err(e) => panic!("read failed: {}", e),
-        }
-    }
-    stream.set_read_timeout(None).unwrap();
-    Some(String::from_utf8(result).unwrap())
-}
-
-/// Subscribe to `scripthash` on a fresh connection and run one periodic tick, so the
-/// connection has a baseline for the next tick.
-#[cfg(not(feature = "liquid"))]
-fn subscribe_and_tick(
-    electrum_server: &ElectrumRPC,
-    electrum_addr: std::net::SocketAddr,
-    scripthash: &str,
-    headers: bool,
-) -> TcpStream {
-    let mut stream = TcpStream::connect(electrum_addr).unwrap();
-    if headers {
-        write_and_read(
-            &mut stream,
-            "{\"jsonrpc\": \"2.0\", \"method\": \"blockchain.headers.subscribe\", \"id\": 1}",
-        );
-    }
-    let s = write_and_read(
-        &mut stream,
-        &format!(
-            "{{\"jsonrpc\": \"2.0\", \"method\": \"blockchain.scripthash.subscribe\", \"params\": [\"{}\"], \"id\": 2}}",
-            scripthash
-        ),
-    );
-    assert_eq!(s, "{\"id\":2,\"jsonrpc\":\"2.0\",\"result\":null}");
-    electrum_server.notify();
-    // nothing changed, so the first tick sends nothing
-    assert_eq!(
-        read_line_within(&mut stream, std::time::Duration::from_secs(2)),
-        None
-    );
-    stream
-}
-
-#[cfg(not(feature = "liquid"))]
-fn expect_scripthash_notification(stream: &mut TcpStream, scripthash: &str) {
-    // A headers subscriber may get a header notification first; skip it.
-    loop {
-        let line = read_line_within(stream, std::time::Duration::from_secs(10))
-            .expect("no blockchain.scripthash.subscribe notification after the periodic tick");
-        let v: serde_json::Value = serde_json::from_str(&line).unwrap();
-        if v["method"] == "blockchain.scripthash.subscribe" {
-            assert_eq!(v["params"][0].as_str(), Some(scripthash));
-            assert!(v["params"][1].is_string(), "status should be set: {}", line);
-            return;
-        }
-        assert_eq!(v["method"], "blockchain.headers.subscribe", "{}", line);
-    }
-}
-
-/// A subscriber is notified when a mempool tx touches its scripthash.
-#[cfg(not(feature = "liquid"))]
-#[test]
-fn test_electrum_subscription_notified_on_mempool_tx() -> Result<()> {
-    let (electrum_server, electrum_addr, mut tester) = common::init_electrum_tester()?;
-    let addr = tester.newaddress()?;
-    let scripthash = electrum_scripthash(&addr);
-    let mut stream = subscribe_and_tick(&electrum_server, electrum_addr, &scripthash, false);
-
-    tester.send(&addr, "0.1 BTC".parse().unwrap())?;
-    electrum_server.notify();
-    expect_scripthash_notification(&mut stream, &scripthash);
-    Ok(())
-}
-
-/// A subscriber is notified when a block confirms a tx for its scripthash that electrs
-/// never saw in its mempool (e.g. mined between two mempool syncs, or never relayed).
-/// The connection did not subscribe to headers.
-#[cfg(not(feature = "liquid"))]
-#[test]
-fn test_electrum_subscription_notified_on_block_without_mempool_tx() -> Result<()> {
-    let (electrum_server, electrum_addr, mut tester) = common::init_electrum_tester()?;
-    let addr = tester.newaddress()?;
-    let scripthash = electrum_scripthash(&addr);
-    let mut stream = subscribe_and_tick(&electrum_server, electrum_addr, &scripthash, false);
-
-    // Send and mine before electrs syncs, so the tx goes straight into the chain index.
-    let client = tester.node_client();
-    let _: bitcoin::Txid = client.call("sendtoaddress", &[addr.to_string().into(), 0.1.into()])?;
-    let miner: bitcoin::Address<bitcoin::address::NetworkUnchecked> =
-        client.call("getnewaddress", &[])?;
-    let _: Vec<bitcoin::BlockHash> = client.call(
-        "generatetoaddress",
-        &[1.into(), miner.assume_checked().to_string().into()],
-    )?;
-    tester.sync()?;
-
-    electrum_server.notify();
-    expect_scripthash_notification(&mut stream, &scripthash);
-    Ok(())
-}
-
-/// Same as above for a connection that also subscribed to headers.
-#[cfg(not(feature = "liquid"))]
-#[test]
-fn test_electrum_subscription_notified_on_block_with_headers_subscription() -> Result<()> {
-    let (electrum_server, electrum_addr, mut tester) = common::init_electrum_tester()?;
-    let addr = tester.newaddress()?;
-    let scripthash = electrum_scripthash(&addr);
-    let mut stream = subscribe_and_tick(&electrum_server, electrum_addr, &scripthash, true);
-
-    let client = tester.node_client();
-    let _: bitcoin::Txid = client.call("sendtoaddress", &[addr.to_string().into(), 0.1.into()])?;
-    let miner: bitcoin::Address<bitcoin::address::NetworkUnchecked> =
-        client.call("getnewaddress", &[])?;
-    let _: Vec<bitcoin::BlockHash> = client.call(
-        "generatetoaddress",
-        &[1.into(), miner.assume_checked().to_string().into()],
-    )?;
-    tester.sync()?;
-
-    electrum_server.notify();
-    expect_scripthash_notification(&mut stream, &scripthash);
-    Ok(())
 }
