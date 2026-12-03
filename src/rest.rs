@@ -2209,6 +2209,10 @@ impl From<errors::Error> for HttpError {
             errors::ErrorKind::DaemonBusy(_) => {
                 return HttpError(StatusCode::SERVICE_UNAVAILABLE, e.to_string())
             }
+            // The daemon answered 503 (a full -rpcworkqueue). Retrying later may well work.
+            errors::ErrorKind::DaemonOverloaded(_) => {
+                return HttpError(StatusCode::SERVICE_UNAVAILABLE, e.to_string())
+            }
             // The daemon could not be reached, or did not answer within the client-facing
             // timeout (see DAEMON_PROXY_RPC_TIMEOUT).
             errors::ErrorKind::DaemonUnavailable(_) => {
@@ -2635,6 +2639,12 @@ mod tests {
             "sendrawtransaction failed".to_string(),
         )));
         assert_eq!(unavailable.0, StatusCode::GATEWAY_TIMEOUT);
+
+        // bitcoind answered 503 (full -rpcworkqueue): transient, so 503 rather than 504.
+        let overloaded = HttpError::from(errors::Error::from(ErrorKind::DaemonOverloaded(
+            "sendrawtransaction failed".to_string(),
+        )));
+        assert_eq!(overloaded.0, StatusCode::SERVICE_UNAVAILABLE);
 
         // bitcoind still warming up: transient, and no longer retried for client requests.
         let warming_up = HttpError::from(errors::Error::from(ErrorKind::RpcError(

@@ -101,9 +101,10 @@ fn jsonrpc_code(e: &Error) -> JsonRpcV2Error {
         | ErrorKind::TooManySubscriptions(_) => JsonRpcV2Error::BadRequest,
         // The daemon could not be reached (or we refused to queue for it) for a request
         // made on the client's behalf. This is a downstream failure, not a client error.
-        ErrorKind::RpcError(..) | ErrorKind::DaemonBusy(_) | ErrorKind::DaemonUnavailable(_) => {
-            JsonRpcV2Error::DaemonError
-        }
+        ErrorKind::RpcError(..)
+        | ErrorKind::DaemonBusy(_)
+        | ErrorKind::DaemonUnavailable(_)
+        | ErrorKind::DaemonOverloaded(_) => JsonRpcV2Error::DaemonError,
         ErrorKind::CheckpointProofBusy(_) => JsonRpcV2Error::DaemonError,
         _ => JsonRpcV2Error::InternalError,
     }

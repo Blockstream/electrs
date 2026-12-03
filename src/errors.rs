@@ -69,6 +69,15 @@ error_chain! {
             display("Daemon is unavailable: {}", msg)
         }
 
+        // The daemon answered HTTP 503 (bitcoind: its -rpcworkqueue is full). It is reachable
+        // but refusing work for now, so retrying later may succeed. Internal callers retry
+        // until it clears; requests made on behalf of an API client give up within their
+        // budget and report it as a transient server-side condition.
+        DaemonOverloaded(msg: String) {
+            description("Daemon RPC overloaded")
+            display("Daemon is overloaded: {}", msg)
+        }
+
         // A checkpoint Merkle proof rebuild refused at the "concurrency" or "memory" limit.
         CheckpointProofBusy(reason: &'static str) {
             description("Checkpoint Merkle proof rebuild refused")

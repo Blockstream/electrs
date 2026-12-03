@@ -804,7 +804,7 @@ impl ChainQuery {
         let _timer = self.start_timer("get_block_txids");
         if self.light_mode {
             // TODO fetch block as binary from REST API instead of as hex
-            let mut blockinfo = self.daemon.getblock_raw(hash, 1).ok()?;
+            let mut blockinfo = self.daemon.getblock_raw_for_client(hash, 1).ok()?;
             Some(serde_json::from_value(blockinfo["tx"].take()).unwrap())
         } else {
             self.store
@@ -817,8 +817,10 @@ impl ChainQuery {
     pub fn try_get_block_txids(&self, hash: &BlockHash) -> Result<Option<Vec<Txid>>> {
         let _timer = self.start_timer("get_block_txids");
         if self.light_mode {
-            let mut blockinfo = match self.daemon.getblock_raw(hash, 1) {
+            let mut blockinfo = match self.daemon.getblock_raw_for_client(hash, 1) {
                 Ok(blockinfo) => blockinfo,
+                // An overloaded daemon is not a missing block: report it so the client can retry.
+                Err(e @ Error(ErrorKind::DaemonOverloaded(_), _)) => return Err(e),
                 Err(_) => return Ok(None),
             };
             Ok(Some(
@@ -867,7 +869,7 @@ impl ChainQuery {
         let _timer = self.start_timer("get_block_meta");
 
         if self.light_mode {
-            let blockinfo = self.daemon.getblock_raw(hash, 1).ok()?;
+            let blockinfo = self.daemon.getblock_raw_for_client(hash, 1).ok()?;
             Some(serde_json::from_value(blockinfo).unwrap())
         } else {
             self.store
@@ -881,7 +883,7 @@ impl ChainQuery {
         let _timer = self.start_timer("get_block_raw");
 
         if self.light_mode {
-            let blockval = self.daemon.getblock_raw(hash, 0).ok()?;
+            let blockval = self.daemon.getblock_raw_for_client(hash, 0).ok()?;
             let blockhex = blockval.as_str().expect("valid block from bitcoind");
             Some(Vec::from_hex(blockhex).expect("valid block from bitcoind"))
         } else {
@@ -1433,7 +1435,7 @@ impl ChainQuery {
             txids
                 .par_iter()
                 .map(|(txid, blockhash)| {
-                    self.lookup_raw_txn(txid, Some(blockhash))
+                    self.try_lookup_raw_txn(txid, Some(blockhash))?
                         .chain_err(|| "missing tx")
                 })
                 .collect()
@@ -1458,7 +1460,7 @@ impl ChainQuery {
             // TODO fetch transaction as binary from REST API instead of as hex
             let txval = self
                 .daemon
-                .gettransaction_raw(txid, blockhash, false)
+                .gettransaction_raw_for_client(txid, blockhash, false)
                 .ok()?;
             let txhex = txval.as_str().expect("valid tx from bitcoind");
             Some(Bytes::from_hex(txhex).expect("valid tx from bitcoind"))
@@ -1483,8 +1485,13 @@ impl ChainQuery {
                 Some(blockhash) => blockhash,
                 None => return Ok(None),
             };
-            let txval = match self.daemon.gettransaction_raw(txid, blockhash, false) {
+            let txval = match self
+                .daemon
+                .gettransaction_raw_for_client(txid, blockhash, false)
+            {
                 Ok(txval) => txval,
+                // An overloaded daemon is not a missing tx: report it so the client can retry.
+                Err(e @ Error(ErrorKind::DaemonOverloaded(_), _)) => return Err(e),
                 Err(_) => return Ok(None),
             };
             let txhex = txval
