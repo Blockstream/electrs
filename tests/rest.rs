@@ -2598,3 +2598,38 @@ fn test_rest_mempool_rbf_reconciliation(use_package: bool) -> Result<()> {
     rest_handle.stop();
     Ok(())
 }
+
+#[cfg(not(feature = "liquid"))]
+#[test]
+fn test_rest_mempool_stats_refresh_on_unchanged_sync() -> Result<()> {
+    use electrs::new_index::{Mempool, MempoolSyncStatus};
+
+    // The /mempool backlog stats are cached for BACKLOG_STATS_TTL (10s) and refreshed during
+    // mempool syncs. A tx indexed while they are fresh must still show up once they expire,
+    // even if every later sync finds nothing to change.
+    let (rest_handle, rest_addr, mut tester) = common::init_rest_tester().unwrap();
+    // tester.sync() force-refreshes the stats: the cached count is 0 as of now.
+    tester.sync()?;
+    assert_eq!(get_json(rest_addr, "/mempool")?["count"].as_u64(), Some(0));
+
+    // Index a tx with a plain sync (no forced refresh) while the stats are still fresh.
+    let addr = tester.newaddress()?;
+    let txid: Txid = tester.node_client().call(
+        "sendtoaddress",
+        &[serde_json::json!(addr.to_string()), serde_json::json!(0.5)],
+    )?;
+    let tip = tester.get_best_block_hash()?;
+    let sync = || Mempool::update(tester.mempool(), tester.daemon(), &tip);
+    assert_eq!(sync()?, MempoolSyncStatus::Synced);
+    let txids = get_json(rest_addr, "/mempool/txids")?;
+    assert_eq!(txids, serde_json::json!([txid.to_string()]));
+    assert_eq!(get_json(rest_addr, "/mempool")?["count"].as_u64(), Some(0));
+
+    // Once the stats expire, a sync with no mempool changes refreshes them.
+    std::thread::sleep(std::time::Duration::from_secs(11));
+    assert_eq!(sync()?, MempoolSyncStatus::Synced);
+    assert_eq!(get_json(rest_addr, "/mempool")?["count"].as_u64(), Some(1));
+
+    rest_handle.stop();
+    Ok(())
+}

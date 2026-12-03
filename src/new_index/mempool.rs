@@ -874,8 +874,30 @@ impl Mempool {
         };
         Ok(match Self::fetch_snapshot(mempool, daemon, tip)? {
             SnapshotFetch::Ready(snapshot) => Self::apply(mempool, snapshot),
+            SnapshotFetch::Done(MempoolSyncStatus::Synced) => {
+                Self::refresh_expired_backlog_stats(mempool);
+                MempoolSyncStatus::Synced
+            }
             SnapshotFetch::Done(status) => status,
         })
+    }
+
+    /// A change indexed while the backlog stats were still fresh is not reflected in them, and
+    /// later syncs that find nothing to change never reach apply(). Refresh expired stats on
+    /// those syncs too, so the stats converge within one TTL of the last change. The write lock
+    /// is only taken when the stats have expired.
+    fn refresh_expired_backlog_stats(mempool: &RwLock<Mempool>) {
+        if !mempool.read().unwrap().backlog_stats_expired() {
+            return;
+        }
+        let mut mempool = mempool.write().unwrap();
+        if mempool.backlog_stats_expired() {
+            mempool.update_backlog_stats();
+        }
+    }
+
+    fn backlog_stats_expired(&self) -> bool {
+        self.backlog_stats.1.elapsed() > Duration::from_secs(BACKLOG_STATS_TTL)
     }
 
     /// Diff bitcoind's mempool against the local view and fetch the missing transactions, without
@@ -1056,7 +1078,7 @@ impl Mempool {
         self.count
             .with_label_values(&["txs"])
             .set(self.txstore.len() as f64);
-        if self.backlog_stats.1.elapsed() > Duration::from_secs(BACKLOG_STATS_TTL) {
+        if self.backlog_stats_expired() {
             self.update_backlog_stats();
         }
         trace!("mempool update finished status={:?}", status);
