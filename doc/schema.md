@@ -27,7 +27,7 @@ Each block results in the following new rows:
 
  * `"D{blockhash}" → ""` (signifies the block was added)
 
-Each transaction results in the following new row:
+Each transaction results in the following new row, unless `--lightmode` is enabled (raw transactions are then queried from bitcoind on demand):
 
  * `"T{txid}" → "{serialized-transaction}"`
 
