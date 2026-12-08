@@ -16,7 +16,7 @@ use serde_json::{from_str, Value};
 
 use electrs_macros::trace;
 
-use crate::chain::Txid;
+use crate::chain::{BlockHash, Txid};
 use crate::config::{Config, RpcLogging};
 use crate::electrum::client_io::write_to_client;
 use crate::electrum::response::{
@@ -150,6 +150,12 @@ struct Connection {
     query: Arc<Query>,
     last_header_entry: Option<HeaderEntry>,
     status_hashes: HashMap<Sha256dHash, Value>, // ScriptHash -> StatusHash
+    // Mempool touched-epoch snapshot from this connection's last periodic tick;
+    // None forces a full subscription scan (first tick / after pruning).
+    mempool_touched_epoch: Option<u64>,
+    // Chain tip at this connection's last periodic tick, tracked whether or not the
+    // client subscribed to headers: a new block forces the full subscription scan.
+    last_tick_tip: Option<BlockHash>,
     // Shared with the connection reaper (via a Weak), which enforces the
     // maximum connection age by shutting the socket down at the deadline.
     stream: Arc<TcpStream>,
@@ -200,6 +206,8 @@ impl Connection {
             query,
             last_header_entry: None, // disable header subscription for now
             status_hashes: HashMap::new(),
+            mempool_touched_epoch: None,
+            last_tick_tip: None,
             stream,
             addr,
             sender,
@@ -669,6 +677,26 @@ impl Connection {
         })
     }
 
+    fn check_subscription_status(
+        query: &Query,
+        txs_limit: usize,
+        script_hash: &Sha256dHash,
+        status_hash: &mut Value,
+        result: &mut Vec<Value>,
+    ) -> Result<()> {
+        let history_txids = get_history(query, &script_hash[..], txs_limit)?;
+        let new_status_hash = get_status_hash(history_txids, query)
+            .map_or(Value::Null, |h| json!(h.to_lower_hex_string()));
+        if new_status_hash != *status_hash {
+            result.push(json!({
+                "jsonrpc": "2.0",
+                "method": "blockchain.scripthash.subscribe",
+                "params": [script_hash, new_status_hash]}));
+            *status_hash = new_status_hash;
+        }
+        Ok(())
+    }
+
     #[trace]
     fn update_subscriptions(&mut self) -> Result<Vec<Value>> {
         let timer = self
@@ -677,9 +705,11 @@ impl Connection {
             .with_label_values(&["periodic_update"])
             .start_timer();
         let mut result = vec![];
+        let mut tip_changed = false;
         if let Some(ref mut last_entry) = self.last_header_entry {
             let entry = self.query.chain().best_header();
             if *last_entry != entry {
+                tip_changed = true;
                 *last_entry = entry;
                 let hex_header = serialize_hex(last_entry.header());
                 let header = json!({"hex": hex_header, "height": last_entry.height()});
@@ -689,18 +719,58 @@ impl Connection {
                     "params": [header]}));
             }
         }
-        for (script_hash, status_hash) in self.status_hashes.iter_mut() {
-            let history_txids = get_history(&self.query, &script_hash[..], self.txs_limit)?;
-            let new_status_hash = get_status_hash(history_txids, &self.query)
-                .map_or(Value::Null, |h| json!(h.to_lower_hex_string()));
-            if new_status_hash == *status_hash {
-                continue;
+        let tip = self.query.chain().best_hash();
+        if self.last_tick_tip != Some(tip) {
+            tip_changed = true;
+            self.last_tick_tip = Some(tip);
+        }
+        // Delta-driven fast path: on a mempool-only tick (no new block), check
+        // only this connection's subscriptions against the mempool touch log
+        // under one read lock (O(subscriptions) with no HashSet allocation, or
+        // O(1) when the epoch did not advance). Drop the lock before querying
+        // history so we never re-enter the mempool RwLock.
+        let (current_epoch, to_check) = {
+            let mempool = self.query.mempool();
+            let epoch = mempool.touched_epoch();
+            let to_check = match self.mempool_touched_epoch {
+                Some(since) if !tip_changed && since == epoch => Some(Vec::new()),
+                Some(since) if !tip_changed && mempool.can_delta_from(since) => Some(
+                    self.status_hashes
+                        .keys()
+                        .filter(|sh| mempool.is_touched_since(&sh.to_byte_array(), since))
+                        .copied()
+                        .collect(),
+                ),
+                _ => None,
+            };
+            (epoch, to_check)
+        };
+        self.mempool_touched_epoch = Some(current_epoch);
+        match to_check {
+            Some(touched_hashes) => {
+                for script_hash in touched_hashes {
+                    if let Some(status_hash) = self.status_hashes.get_mut(&script_hash) {
+                        Self::check_subscription_status(
+                            &self.query,
+                            self.txs_limit,
+                            &script_hash,
+                            status_hash,
+                            &mut result,
+                        )?;
+                    }
+                }
             }
-            result.push(json!({
-                "jsonrpc": "2.0",
-                "method": "blockchain.scripthash.subscribe",
-                "params": [script_hash, new_status_hash]}));
-            *status_hash = new_status_hash;
+            None => {
+                for (script_hash, status_hash) in self.status_hashes.iter_mut() {
+                    Self::check_subscription_status(
+                        &self.query,
+                        self.txs_limit,
+                        script_hash,
+                        status_hash,
+                        &mut result,
+                    )?;
+                }
+            }
         }
         timer.observe_duration();
         Ok(result)
