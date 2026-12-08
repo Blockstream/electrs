@@ -933,3 +933,243 @@ fn read_line(stream: &mut TcpStream) -> String {
     }
     std::str::from_utf8(&result).unwrap().to_string()
 }
+
+/// Electrum protocol script hash of an address: SHA256 of the scriptPubKey, reversed, as hex
+#[cfg(not(feature = "liquid"))]
+fn electrum_scripthash(addr: &bitcoin::Address) -> String {
+    use bitcoin::hashes::{sha256, Hash};
+    use bitcoin::hex::DisplayHex;
+    let mut hash = sha256::Hash::hash(addr.script_pubkey().as_bytes()).to_byte_array();
+    hash.reverse();
+    hash.to_lower_hex_string()
+}
+
+/// Read one line, or None if nothing arrives within `timeout`
+#[cfg(not(feature = "liquid"))]
+fn read_line_within(stream: &mut TcpStream, timeout: std::time::Duration) -> Option<String> {
+    stream.set_read_timeout(Some(timeout)).unwrap();
+    let mut result = vec![];
+    loop {
+        let mut buf = [0u8];
+        match stream.read_exact(&mut buf) {
+            Ok(()) if buf[0] == b'\n' => break,
+            Ok(()) => result.push(buf[0]),
+            Err(e)
+                if result.is_empty()
+                    && matches!(
+                        e.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) =>
+            {
+                return None
+            }
+            Err(e) => panic!("read failed: {}", e),
+        }
+    }
+    stream.set_read_timeout(None).unwrap();
+    Some(String::from_utf8(result).unwrap())
+}
+
+/// Subscribe to `scripthash` on a fresh connection and run one periodic tick, so the
+/// connection has a baseline for the next tick.
+#[cfg(not(feature = "liquid"))]
+fn subscribe_and_tick(
+    electrum_server: &ElectrumRPC,
+    electrum_addr: std::net::SocketAddr,
+    scripthash: &str,
+    headers: bool,
+) -> TcpStream {
+    let mut stream = TcpStream::connect(electrum_addr).unwrap();
+    if headers {
+        write_and_read(
+            &mut stream,
+            "{\"jsonrpc\": \"2.0\", \"method\": \"blockchain.headers.subscribe\", \"id\": 1}",
+        );
+    }
+    let s = write_and_read(
+        &mut stream,
+        &format!(
+            "{{\"jsonrpc\": \"2.0\", \"method\": \"blockchain.scripthash.subscribe\", \"params\": [\"{}\"], \"id\": 2}}",
+            scripthash
+        ),
+    );
+    assert_eq!(s, "{\"id\":2,\"jsonrpc\":\"2.0\",\"result\":null}");
+    electrum_server.notify();
+    // nothing changed, so the first tick sends nothing
+    assert_eq!(
+        read_line_within(&mut stream, std::time::Duration::from_secs(2)),
+        None
+    );
+    stream
+}
+
+#[cfg(not(feature = "liquid"))]
+fn expect_scripthash_notification(stream: &mut TcpStream, scripthash: &str) -> String {
+    // A headers subscriber may get a header notification first; skip it.
+    loop {
+        let line = read_line_within(stream, std::time::Duration::from_secs(10))
+            .expect("no blockchain.scripthash.subscribe notification after the periodic tick");
+        let v: serde_json::Value = serde_json::from_str(&line).unwrap();
+        if v["method"] == "blockchain.scripthash.subscribe" {
+            assert_eq!(v["params"][0].as_str(), Some(scripthash));
+            let status = v["params"][1]
+                .as_str()
+                .unwrap_or_else(|| panic!("status should be set: {}", line));
+            return status.to_string();
+        }
+        assert_eq!(v["method"], "blockchain.headers.subscribe", "{}", line);
+    }
+}
+
+/// A subscriber is notified when a mempool tx touches its scripthash.
+#[cfg(not(feature = "liquid"))]
+#[test]
+fn test_electrum_subscription_notified_on_mempool_tx() -> Result<()> {
+    let (electrum_server, electrum_addr, mut tester) = common::init_electrum_tester()?;
+    let addr = tester.newaddress()?;
+    let scripthash = electrum_scripthash(&addr);
+    let mut stream = subscribe_and_tick(&electrum_server, electrum_addr, &scripthash, false);
+
+    tester.send(&addr, "0.1 BTC".parse().unwrap())?;
+    electrum_server.notify();
+    expect_scripthash_notification(&mut stream, &scripthash);
+    Ok(())
+}
+
+/// A subscriber is notified when a block confirms a tx for its scripthash that electrs
+/// never saw in its mempool (e.g. mined between two mempool syncs, or never relayed).
+/// The connection did not subscribe to headers.
+#[cfg(not(feature = "liquid"))]
+#[test]
+fn test_electrum_subscription_notified_on_block_without_mempool_tx() -> Result<()> {
+    let (electrum_server, electrum_addr, mut tester) = common::init_electrum_tester()?;
+    let addr = tester.newaddress()?;
+    let scripthash = electrum_scripthash(&addr);
+    let mut stream = subscribe_and_tick(&electrum_server, electrum_addr, &scripthash, false);
+
+    // Send and mine before electrs syncs, so the tx goes straight into the chain index.
+    let client = tester.node_client();
+    let _: bitcoin::Txid = client.call("sendtoaddress", &[addr.to_string().into(), 0.1.into()])?;
+    let miner: bitcoin::Address<bitcoin::address::NetworkUnchecked> =
+        client.call("getnewaddress", &[])?;
+    let _: Vec<bitcoin::BlockHash> = client.call(
+        "generatetoaddress",
+        &[1.into(), miner.assume_checked().to_string().into()],
+    )?;
+    tester.sync()?;
+
+    electrum_server.notify();
+    expect_scripthash_notification(&mut stream, &scripthash);
+    Ok(())
+}
+
+/// Same as above for a connection that also subscribed to headers.
+#[cfg(not(feature = "liquid"))]
+#[test]
+fn test_electrum_subscription_notified_on_block_with_headers_subscription() -> Result<()> {
+    let (electrum_server, electrum_addr, mut tester) = common::init_electrum_tester()?;
+    let addr = tester.newaddress()?;
+    let scripthash = electrum_scripthash(&addr);
+    let mut stream = subscribe_and_tick(&electrum_server, electrum_addr, &scripthash, true);
+
+    let client = tester.node_client();
+    let _: bitcoin::Txid = client.call("sendtoaddress", &[addr.to_string().into(), 0.1.into()])?;
+    let miner: bitcoin::Address<bitcoin::address::NetworkUnchecked> =
+        client.call("getnewaddress", &[])?;
+    let _: Vec<bitcoin::BlockHash> = client.call(
+        "generatetoaddress",
+        &[1.into(), miner.assume_checked().to_string().into()],
+    )?;
+    tester.sync()?;
+
+    electrum_server.notify();
+    expect_scripthash_notification(&mut stream, &scripthash);
+    Ok(())
+}
+
+/// A subscriber to a child tx's scripthash is notified when its unconfirmed parent confirms
+/// while the child remains in the mempool (Electrum height changes from -1 to 0, changing the
+/// status hash even though the child tx itself never left the mempool and the parent does not
+/// touch the child's scripthash).
+#[cfg(not(feature = "liquid"))]
+#[test]
+fn test_electrum_subscription_notified_when_parent_confirms_and_child_stays_in_mempool(
+) -> Result<()> {
+    use bitcoin::hashes::{sha256, Hash};
+    use bitcoin::hex::DisplayHex;
+
+    let (electrum_server, electrum_addr, mut tester) = common::init_electrum_tester()?;
+    let parent_addr = tester.newaddress()?;
+    let child_addr = tester.newaddress()?;
+    let child_scripthash = electrum_scripthash(&child_addr);
+    let mut stream = subscribe_and_tick(&electrum_server, electrum_addr, &child_scripthash, false);
+
+    // Create an unconfirmed parent tx paying to `parent_addr`.
+    let parent_txid = tester.send(&parent_addr, "0.2 BTC".parse().unwrap())?;
+    let parent_tx = tester.get_raw_transaction(parent_txid)?;
+    let parent_vout = parent_tx
+        .output
+        .iter()
+        .position(|o| o.script_pubkey == parent_addr.script_pubkey())
+        .expect("parent output paying to parent_addr") as u32;
+
+    // Create an unconfirmed child tx spending `parent_tx` and paying exclusively to `child_addr`.
+    let raw_child: String = tester.node_client().call(
+        "createrawtransaction",
+        &[
+            json!([{ "txid": parent_txid.to_string(), "vout": parent_vout }]),
+            json!({ child_addr.to_string(): 0.19 }),
+        ],
+    )?;
+    let signed_child: serde_json::Value = tester
+        .node_client()
+        .call("signrawtransactionwithwallet", &[json!(raw_child)])?;
+    assert_eq!(signed_child["complete"].as_bool(), Some(true));
+    let child_txid: bitcoin::Txid = tester.node_client().call(
+        "sendrawtransaction",
+        &[json!(signed_child["hex"].as_str().unwrap())],
+    )?;
+    tester.sync()?;
+
+    let expected_status = |height: i64| {
+        sha256::Hash::hash(format!("{}:{}:", child_txid, height).as_bytes())
+            .to_byte_array()
+            .to_lower_hex_string()
+    };
+
+    // First notification: child is in the mempool with an unconfirmed parent -> height -1.
+    electrum_server.notify();
+    let status_unconfirmed_parent = expect_scripthash_notification(&mut stream, &child_scripthash);
+    assert_eq!(
+        status_unconfirmed_parent,
+        expected_status(-1),
+        "child with unconfirmed parent should have height -1"
+    );
+
+    // Mine a block containing ONLY the parent tx so the child stays in the mempool.
+    let miner = tester.newaddress()?;
+    let _: serde_json::Value = tester.node_client().call(
+        "generateblock",
+        &[json!(miner.to_string()), json!([parent_txid.to_string()])],
+    )?;
+    let mempool_txids = tester.node_client().get_raw_mempool()?.0;
+    assert!(
+        !mempool_txids.contains(&parent_txid.to_string()),
+        "parent must be confirmed"
+    );
+    assert!(
+        mempool_txids.contains(&child_txid.to_string()),
+        "child must stay in the mempool"
+    );
+    tester.sync()?;
+
+    // Second notification: parent confirmed while child stayed in mempool -> height 0.
+    electrum_server.notify();
+    let status_confirmed_parent = expect_scripthash_notification(&mut stream, &child_scripthash);
+    assert_eq!(
+        status_confirmed_parent,
+        expected_status(0),
+        "child whose parent confirmed should transition to height 0"
+    );
+    Ok(())
+}

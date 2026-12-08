@@ -30,6 +30,82 @@ use crate::elements::asset;
 
 const RECENT_TXS_SIZE: usize = 10;
 const BACKLOG_STATS_TTL: u64 = 10;
+const MAX_TOUCHED_ENTRIES: usize = 200_000;
+const TOUCHED_EPOCH_WINDOW: u64 = 720;
+
+/// Bounded per-scripthash touch log for delta-driven Electrum subscription updates.
+///
+/// Invariant: for every scripthash touched at epoch `e > floor`, `entries.get(&sh)`
+/// is `Some(&e')` with `e' >= e`. Therefore:
+/// - if `since < floor`, a caller must fall back to a full scan;
+/// - if `since >= floor`, every touch strictly after `since` is present in `entries`.
+struct TouchedTracker {
+    entries: HashMap<FullHash, u64>,
+    epoch: u64,
+    floor: u64,
+    max_entries: usize,
+    epoch_window: u64,
+}
+
+impl TouchedTracker {
+    fn new(max_entries: usize, epoch_window: u64) -> Self {
+        Self {
+            entries: HashMap::new(),
+            epoch: 0,
+            floor: 0,
+            max_entries,
+            epoch_window,
+        }
+    }
+
+    fn epoch(&self) -> u64 {
+        self.epoch
+    }
+
+    fn advance_epoch(&mut self) {
+        self.epoch += 1;
+    }
+
+    fn record(&mut self, scripthash: FullHash) {
+        // If this epoch already hit the hard cap and advanced `floor == epoch`,
+        // every connection from an earlier epoch will already fall back to a
+        // full scan; skip further inserts in this epoch.
+        if self.floor == self.epoch {
+            return;
+        }
+        if let Some(entry) = self.entries.get_mut(&scripthash) {
+            *entry = self.epoch;
+            return;
+        }
+        if self.entries.len() >= self.max_entries {
+            let age_floor = self.epoch.saturating_sub(self.epoch_window);
+            if age_floor > self.floor {
+                self.entries.retain(|_, e| *e > age_floor);
+                self.floor = age_floor;
+            }
+            // Enforce a hard cap with amortized headroom: if age-based pruning did
+            // not free at least 25% of capacity (e.g. a high-churn burst within the
+            // window), clear the map and advance `floor` to `epoch` so connections
+            // fall back to one full scan instead of running `retain` on every mutation.
+            let target_after_prune = self.max_entries.saturating_mul(3) / 4;
+            if self.entries.len() > target_after_prune || self.entries.len() >= self.max_entries {
+                self.entries.clear();
+                self.floor = self.epoch;
+                return;
+            }
+        }
+        self.entries.insert(scripthash, self.epoch);
+    }
+
+    fn can_delta_from(&self, since: u64) -> bool {
+        since >= self.floor
+    }
+
+    fn is_touched_since(&self, scripthash: &FullHash, since: u64) -> bool {
+        debug_assert!(since >= self.floor);
+        self.entries.get(scripthash).map_or(false, |e| *e > since)
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MempoolSyncStatus {
@@ -45,6 +121,8 @@ pub struct Mempool {
     feeinfo: HashMap<Txid, TxFeeInfo>,
     // Map txid -> scripthashes touched, to prune efficiently on eviction.
     tx_scripthashes: HashMap<Txid, Vec<FullHash>>,
+    // Delta tracking for electrum subscription updates: scripthash -> last epoch touched.
+    touched: TouchedTracker,
     history: HashMap<FullHash, Vec<TxHistoryInfo>>, // ScriptHash -> {history_entries}
     edges: HashMap<OutPoint, (Txid, u32)>,          // OutPoint -> (spending_txid, spending_vin)
     recent: ArrayDeque<TxOverview, RECENT_TXS_SIZE, Wrapping>, // The N most recent txs to enter the mempool
@@ -83,6 +161,7 @@ impl Mempool {
             txstore: HashMap::new(),
             feeinfo: HashMap::new(),
             tx_scripthashes: HashMap::new(),
+            touched: TouchedTracker::new(MAX_TOUCHED_ENTRIES, TOUCHED_EPOCH_WINDOW),
             history: HashMap::new(),
             edges: HashMap::new(),
             recent: ArrayDeque::new(),
@@ -439,6 +518,10 @@ impl Mempool {
         // Fails if any are missing.
         txos.extend(self.lookup_txos(remain_prevouts)?);
 
+        if !txs_map.is_empty() {
+            self.touched.advance_epoch();
+        }
+
         // Add to txstore and indexes
         for (txid, tx) in txs_map {
             self.txstore.insert(txid, tx);
@@ -511,6 +594,9 @@ impl Mempool {
             }
             tx_scripthashes.sort_unstable();
             tx_scripthashes.dedup();
+            for sh in &tx_scripthashes {
+                self.touched.record(*sh);
+            }
             self.tx_scripthashes.insert(txid, tx_scripthashes);
             for (i, txi) in tx.input.iter().enumerate() {
                 self.edges.insert(txi.previous_output, (txid, i as u32));
@@ -597,12 +683,34 @@ impl Mempool {
         dropped.into_iter().collect()
     }
 
+    /// Current touched-epoch; bumped on every non-empty mempool add/removal batch.
+    pub fn touched_epoch(&self) -> u64 {
+        self.touched.epoch()
+    }
+
+    /// Whether a connection whose last tick snapshotted `since` can check its
+    /// subscriptions via `is_touched_since` without missing mutations (i.e. `since`
+    /// does not predate the pruning floor).
+    pub fn can_delta_from(&self, since: u64) -> bool {
+        self.touched.can_delta_from(since)
+    }
+
+    /// Whether `scripthash` was touched strictly after `since`.
+    /// Callers must verify `can_delta_from(since)` first.
+    pub fn is_touched_since(&self, scripthash: &FullHash, since: u64) -> bool {
+        self.touched.is_touched_since(scripthash, since)
+    }
+
     #[trace]
     fn remove(&mut self, to_remove: HashSet<&Txid>) {
         self.delta
             .with_label_values(&["remove"])
             .observe(to_remove.len() as f64);
         let _timer = self.latency.with_label_values(&["remove"]).start_timer();
+
+        if !to_remove.is_empty() {
+            self.touched.advance_epoch();
+        }
 
         for txid in &to_remove {
             let tx = self
@@ -618,6 +726,28 @@ impl Mempool {
                 .tx_scripthashes
                 .remove(*txid)
                 .unwrap_or_else(|| panic!("missing tx_scripthashes for {}", txid));
+            for sh in &scripthashes {
+                self.touched.record(*sh);
+            }
+            // If a removed (e.g. confirmed) parent has unconfirmed children still
+            // in the mempool, their Electrum height can change from -1 to 0 even
+            // when their scripthashes are disjoint from the parent's. Mark those
+            // children's scripthashes touched so delta ticks never miss the update.
+            for vout in 0..tx.output.len() {
+                let outpoint = OutPoint {
+                    txid: **txid,
+                    vout: vout as u32,
+                };
+                if let Some((child_txid, _)) = self.edges.get(&outpoint) {
+                    if !to_remove.contains(child_txid) {
+                        if let Some(child_scripthashes) = self.tx_scripthashes.get(child_txid) {
+                            for sh in child_scripthashes {
+                                self.touched.record(*sh);
+                            }
+                        }
+                    }
+                }
+            }
             prune_history_entries(&mut self.history, &scripthashes, txid);
 
             for txin in tx.input {
@@ -879,5 +1009,100 @@ impl BacklogStats {
             total_fee,
             fee_histogram: make_fee_histogram(fees.iter().copied().collect()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn hash(id: u64) -> FullHash {
+        let mut h = [0u8; 32];
+        h[..8].copy_from_slice(&id.to_le_bytes());
+        h
+    }
+
+    #[test]
+    fn touched_tracker_basic_and_epoch_filtering() {
+        let mut tracker = TouchedTracker::new(100, 10);
+        assert_eq!(tracker.epoch(), 0);
+        assert!(tracker.can_delta_from(0));
+        assert!(!tracker.is_touched_since(&hash(1), 0));
+
+        tracker.advance_epoch();
+        tracker.record(hash(1));
+        assert_eq!(tracker.epoch(), 1);
+        assert!(tracker.is_touched_since(&hash(1), 0));
+        assert!(!tracker.is_touched_since(&hash(1), 1));
+        assert!(!tracker.is_touched_since(&hash(2), 0));
+
+        tracker.advance_epoch();
+        tracker.record(hash(2));
+        assert!(tracker.is_touched_since(&hash(1), 0));
+        assert!(!tracker.is_touched_since(&hash(1), 1));
+        assert!(tracker.is_touched_since(&hash(2), 1));
+    }
+
+    #[test]
+    fn touched_tracker_age_pruning_preserves_recent_entries() {
+        let mut tracker = TouchedTracker::new(4, 5);
+        // 3 old entries at epochs 1..=3
+        for i in 1..=3 {
+            tracker.advance_epoch();
+            tracker.record(hash(i));
+        }
+        // 1 recent entry at epoch 10
+        for _ in 4..=10 {
+            tracker.advance_epoch();
+        }
+        tracker.record(hash(10));
+        assert_eq!(tracker.entries.len(), 4);
+
+        // At epoch 11, inserting a 5th entry hits max_entries=4.
+        // age_floor = 11 - 5 = 6 drops epochs 1..=3 (3 entries), leaving 1 <= 3 (75% of 4).
+        tracker.advance_epoch();
+        tracker.record(hash(11));
+
+        assert_eq!(tracker.floor, 6);
+        assert_eq!(tracker.entries.len(), 2);
+        assert!(!tracker.can_delta_from(5));
+        assert!(tracker.can_delta_from(6));
+        assert!(tracker.is_touched_since(&hash(10), 6));
+        assert!(tracker.is_touched_since(&hash(11), 10));
+    }
+
+    #[test]
+    fn touched_tracker_hard_cap_clears_young_burst_and_recovers() {
+        let mut tracker = TouchedTracker::new(4, 100);
+        // Fill map with 4 entries all within the epoch window
+        tracker.advance_epoch();
+        for i in 1..=4 {
+            tracker.record(hash(i));
+        }
+        assert_eq!(tracker.entries.len(), 4);
+
+        // Updating an existing entry at capacity must not trigger eviction
+        tracker.advance_epoch();
+        tracker.record(hash(1));
+        assert_eq!(tracker.entries.len(), 4);
+        assert_eq!(tracker.floor, 0);
+
+        // Inserting a brand-new entry at capacity cannot be satisfied by age pruning:
+        // hard cap clears the map and bumps floor == epoch so no repeated retain runs.
+        tracker.advance_epoch(); // epoch = 3
+        tracker.record(hash(5));
+        tracker.record(hash(6)); // skipped while floor == epoch
+        assert_eq!(tracker.entries.len(), 0);
+        assert_eq!(tracker.floor, 3);
+        assert!(!tracker.can_delta_from(2));
+        assert!(tracker.can_delta_from(3));
+
+        // Next epoch resumes tracking cleanly from an empty map
+        tracker.advance_epoch(); // epoch = 4
+        tracker.record(hash(7));
+        assert_eq!(tracker.entries.len(), 1);
+        assert!(tracker.can_delta_from(3));
+        assert!(tracker.is_touched_since(&hash(7), 3));
+        assert!(!tracker.is_touched_since(&hash(1), 3));
     }
 }
