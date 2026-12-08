@@ -132,6 +132,8 @@ pub struct Config {
     pub electrum_announce: bool,
     #[cfg(feature = "electrum-discovery")]
     pub tor_proxy: Option<std::net::SocketAddr>,
+    #[cfg(feature = "electrum-discovery")]
+    pub electrum_blacklist_url: Option<String>,
 }
 
 fn str_to_socketaddr(address: &str, what: &str) -> SocketAddr {
@@ -471,6 +473,11 @@ impl Config {
                 .long("tor-proxy")
                 .help("ip:addr of socks proxy for accessing onion hosts")
                 .takes_value(true),
+        ).arg(
+            Arg::with_name("electrum_blacklist_url")
+                .long("electrum-blacklist-url")
+                .help("URL of a JSON list of malicious servers that are never checked nor announced to clients (default on Bitcoin mainnet: https://electrum.org/blacklist.json, elsewhere: none). Use \"none\" to disable.")
+                .takes_value(true),
         );
 
         let m = args.get_matches();
@@ -738,6 +745,17 @@ impl Config {
         #[cfg(not(feature = "electrum-discovery"))]
         let electrum_public_hosts: Option<crate::electrum::ServerHosts> = None;
 
+        #[cfg(feature = "electrum-discovery")]
+        let electrum_blacklist_url = match m.value_of("electrum_blacklist_url") {
+            Some("") | Some("none") => None,
+            Some(url) => Some(url.to_string()),
+            None => match network_type {
+                #[cfg(not(feature = "liquid"))]
+                Network::Bitcoin => Some(crate::electrum::DEFAULT_BLACKLIST_URL.to_string()),
+                _ => None,
+            },
+        };
+
         let mut log = stderrlog::new();
         // Base verbosity is 2 (Info), each -v flag adds one level:
         // no flags = Info, -v = Debug, -vv = Trace
@@ -838,6 +856,8 @@ impl Config {
             electrum_announce: m.is_present("electrum_announce"),
             #[cfg(feature = "electrum-discovery")]
             tor_proxy: m.value_of("tor_proxy").map(|s| s.parse().unwrap()),
+            #[cfg(feature = "electrum-discovery")]
+            electrum_blacklist_url,
         };
         match &config.cookie {
             Some(auth) => log::debug!("daemon authentication: {:?}", auth),

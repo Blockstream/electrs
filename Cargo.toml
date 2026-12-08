@@ -18,7 +18,7 @@ unexpected_cfgs = { level = "warn", check-cfg = ["cfg(has_error_description_depr
 
 [features]
 liquid = ["elements", "reqwest"]
-electrum-discovery = ["electrum-client"]
+electrum-discovery = ["electrum-client", "reqwest"]
 bench = []
 otlp-tracing = [
     "tracing",

@@ -1450,6 +1450,9 @@ impl RPC {
                 config.tor_proxy,
             ));
             DiscoveryManager::spawn_jobs_thread(Arc::clone(&discovery));
+            if let Some(url) = &config.electrum_blacklist_url {
+                DiscoveryManager::spawn_blacklist_thread(Arc::clone(&discovery), url.clone());
+            }
             discovery
         });
 

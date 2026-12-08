@@ -719,6 +719,8 @@ pub fn test_config(
         electrum_announce: false,
         #[cfg(feature = "electrum-discovery")]
         tor_proxy: None,
+        #[cfg(feature = "electrum-discovery")]
+        electrum_blacklist_url: None,
     }
 }
 
