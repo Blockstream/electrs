@@ -836,6 +836,12 @@ mod tests {
             utxos_checkpoint_limit: 1_000,
             electrum_txs_limit: 100,
             electrum_public_hosts: None,
+            #[cfg(feature = "electrum-discovery")]
+            electrum_announce: false,
+            #[cfg(feature = "electrum-discovery")]
+            tor_proxy: None,
+            #[cfg(feature = "electrum-discovery")]
+            electrum_blacklist_url: None,
             electrum_subscription_limit: 10_000,
             electrum_checkpoint_proof_concurrency_limit: 2,
             electrum_checkpoint_merkle_cache_mb: 256,
