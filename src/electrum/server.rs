@@ -40,6 +40,7 @@ use elements::encode::serialize_hex;
 
 const ELECTRS_VERSION: &str = env!("CARGO_PKG_VERSION");
 const PROTOCOL_VERSION: ProtocolVersion = ProtocolVersion::new(1, 4);
+const PROTOCOL_MIN: ProtocolVersion = ProtocolVersion::new(1, 4);
 const MAX_HEADERS: usize = 2016;
 const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(100);
 #[cfg(feature = "electrum-discovery")]
@@ -90,6 +91,25 @@ fn bool_from_value_or(val: Option<&Value>, name: &str, default: bool) -> Result<
         return Ok(default);
     }
     bool_from_value(val, name)
+}
+
+// The highest protocol version both sides speak, up to `max` (see server.version in the spec).
+fn negotiate_version(client: Option<&Value>, max: ProtocolVersion) -> Result<ProtocolVersion> {
+    let parse = |v: &Value| v.as_str()?.parse::<ProtocolVersion>().ok();
+    let (client_min, client_max) = match client {
+        None | Some(Value::Null) => (Some(PROTOCOL_MIN), Some(PROTOCOL_MIN)),
+        Some(Value::Array(range)) if range.len() == 2 => (parse(&range[0]), parse(&range[1])),
+        Some(version) => (parse(version), parse(version)),
+    };
+    match (client_min, client_max.map(|client_max| client_max.min(max))) {
+        (Some(client_min), Some(version)) if version >= client_min && version >= PROTOCOL_MIN => {
+            Ok(version)
+        }
+        _ => Err(invalid_params(format!(
+            "unsupported protocol version {}",
+            json!(client)
+        ))),
+    }
 }
 
 fn jsonrpc_code(e: &Error) -> JsonRpcV2Error {
@@ -150,6 +170,8 @@ struct Connection {
     query: Arc<Query>,
     last_header_entry: Option<HeaderEntry>,
     status_hashes: HashMap<Sha256dHash, Value>, // ScriptHash -> StatusHash
+    // Set by server.version, or to PROTOCOL_MIN by any request that comes before it.
+    protocol_version: Option<ProtocolVersion>,
     // Shared with the connection reaper (via a Weak), which enforces the
     // maximum connection age by shutting the socket down at the deadline.
     stream: Arc<TcpStream>,
@@ -200,6 +222,7 @@ impl Connection {
             query,
             last_header_entry: None, // disable header subscription for now
             status_hashes: HashMap::new(),
+            protocol_version: None,
             stream,
             addr,
             sender,
@@ -227,10 +250,13 @@ impl Connection {
         Ok(result)
     }
 
-    fn server_version(&self) -> Result<Value> {
+    fn server_version(&mut self, params: &[Value]) -> Result<Value> {
+        let max = self.protocol_version.clone().unwrap_or(PROTOCOL_VERSION);
+        let version = negotiate_version(params.get(1), max)?;
+        self.protocol_version = Some(version.clone());
         Ok(json!([
             format!("electrs-esplora {}", ELECTRS_VERSION),
-            PROTOCOL_VERSION
+            version
         ]))
     }
 
@@ -596,6 +622,10 @@ impl Connection {
     fn handle_command(&mut self, method: &str, params: &[Value], id: &Value) -> Result<Value> {
         let started = Instant::now();
 
+        if method != "server.version" && self.protocol_version.is_none() {
+            self.protocol_version = Some(PROTOCOL_MIN);
+        }
+
         let result = match method {
             "blockchain.block.header" => self.blockchain_block_header(&params),
             "blockchain.block.headers" => self.blockchain_block_headers(&params),
@@ -623,7 +653,7 @@ impl Connection {
             "server.donation_address" => self.server_donation_address(),
             "server.peers.subscribe" => self.server_peers_subscribe(),
             "server.ping" => Ok(Value::Null),
-            "server.version" => self.server_version(),
+            "server.version" => self.server_version(&params),
             "server.features" => self.server_features(),
 
             #[cfg(feature = "electrum-discovery")]
@@ -1614,6 +1644,21 @@ mod tests {
             result,
             "d474826bbd126d38bdfb1e61bf727a2d9a306ea1645071faf2638cc3891a2b30"
         );
+    }
+
+    #[test]
+    fn negotiate_version_picks_the_highest_common_version() {
+        let v = |s: &str| s.parse::<ProtocolVersion>().unwrap();
+        let negotiate = |client: Value, max: &str| negotiate_version(Some(&client), v(max)).ok();
+        assert_eq!(negotiate_version(None, v("1.6")).ok(), Some(v("1.4")));
+        assert_eq!(negotiate(json!("1.4"), "1.6"), Some(v("1.4")));
+        assert_eq!(negotiate(json!(["1.4", "1.6"]), "1.6"), Some(v("1.6")));
+        assert_eq!(negotiate(json!(["1.4", "1.6"]), "1.4"), Some(v("1.4")));
+        assert_eq!(negotiate(json!(["1.5", "1.7"]), "1.6"), Some(v("1.6")));
+        assert_eq!(negotiate(json!(["1.5", "1.6"]), "1.4"), None);
+        assert_eq!(negotiate(json!("1.3"), "1.6"), None);
+        assert_eq!(negotiate(json!("abc"), "1.6"), None);
+        assert_eq!(negotiate(json!(["1.4"]), "1.6"), None);
     }
 
     fn tracking(count: usize) -> HashMap<Sha256dHash, Value> {

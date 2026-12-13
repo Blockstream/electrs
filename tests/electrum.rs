@@ -320,6 +320,42 @@ fn test_electrum_raw() {
 }
 
 #[test]
+fn test_electrum_server_version() {
+    let (_electrum_server, electrum_addr, mut _tester) = common::init_electrum_tester().unwrap();
+
+    // extra args are ignored
+    let mut stream = TcpStream::connect(electrum_addr).unwrap();
+    let s = write_and_read(
+        &mut stream,
+        "{\"jsonrpc\": \"2.0\", \"method\": \"server.version\", \"params\": [\"test\", [\"1.4\", \"1.6\"], \"extra\", 9999.9, {}], \"id\": 0}",
+    );
+    let expected = "{\"id\":0,\"jsonrpc\":\"2.0\",\"result\":[\"electrs-esplora 0.4.1\",\"1.4\"]}";
+    assert_eq!(s, expected);
+
+    // no version in common
+    let mut stream = TcpStream::connect(electrum_addr).unwrap();
+    let s = write_and_read(
+        &mut stream,
+        "{\"jsonrpc\": \"2.0\", \"method\": \"server.version\", \"params\": [\"test\", [\"1.5\", \"1.6\"]], \"id\": 1}",
+    );
+    let expected = "{\"error\":{\"code\":-32602,\"message\":\"unsupported protocol version [\\\"1.5\\\",\\\"1.6\\\"]\"},\"id\":1,\"jsonrpc\":\"2.0\"}";
+    assert_eq!(s, expected);
+
+    // a request before server.version keeps the connection at 1.4
+    let mut stream = TcpStream::connect(electrum_addr).unwrap();
+    write_and_read(
+        &mut stream,
+        "{\"jsonrpc\": \"2.0\", \"method\": \"server.ping\", \"id\": 2}",
+    );
+    let s = write_and_read(
+        &mut stream,
+        "{\"jsonrpc\": \"2.0\", \"method\": \"server.version\", \"params\": [\"test\", [\"1.4\", \"1.6\"]], \"id\": 3}",
+    );
+    let expected = "{\"id\":3,\"jsonrpc\":\"2.0\",\"result\":[\"electrs-esplora 0.4.1\",\"1.4\"]}";
+    assert_eq!(s, expected);
+}
+
+#[test]
 fn test_electrum_server_features_without_public_hosts() {
     // Electrum >= 4.7.0 calls server.features on connect, so it must answer
     // even when peer discovery is off (no --electrum-public-hosts). See #229.
