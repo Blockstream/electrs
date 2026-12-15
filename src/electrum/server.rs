@@ -25,7 +25,7 @@ use crate::electrum::response::{
 use crate::electrum::{get_electrum_height, ProtocolVersion};
 use crate::errors::*;
 use crate::metrics::{
-    Counter, CounterVec, Gauge, HistogramOpts, HistogramVec, MetricOpts, Metrics,
+    Counter, CounterVec, Gauge, Histogram, HistogramOpts, HistogramVec, MetricOpts, Metrics,
 };
 use crate::new_index::{Query, Utxo};
 use crate::util::electrum_merkle::{get_header_merkle_proof, get_id_from_pos, get_tx_merkle_proof};
@@ -130,12 +130,42 @@ fn get_status_hash(txs: Vec<(Txid, Option<BlockId>)>, query: &Query) -> Option<F
     }
 }
 
-fn subscription_allowed(
-    status_hashes: &HashMap<Sha256dHash, Value>,
+fn subscription_allowed<V>(
+    status_hashes: &HashMap<Sha256dHash, V>,
     script_hash: &Sha256dHash,
     limit: usize,
 ) -> bool {
     limit == 0 || status_hashes.len() < limit || status_hashes.contains_key(script_hash)
+}
+
+struct Subscription {
+    status_hash: Value,
+    notifications: u64,
+    since: Instant,
+}
+
+impl Subscription {
+    fn new(status_hash: Value) -> Self {
+        Subscription {
+            status_hash,
+            notifications: 0,
+            since: Instant::now(),
+        }
+    }
+
+    fn observe_end(&self, stats: &Stats) {
+        stats
+            .subscription_notifications
+            .observe(self.notifications as f64);
+        stats
+            .subscription_lifetime
+            .observe(self.since.elapsed().as_secs_f64());
+    }
+}
+
+enum NotificationKind {
+    Header,
+    ScriptHash(Sha256dHash),
 }
 
 macro_rules! conditionally_log_rpc_event {
@@ -149,7 +179,7 @@ macro_rules! conditionally_log_rpc_event {
 struct Connection {
     query: Arc<Query>,
     last_header_entry: Option<HeaderEntry>,
-    status_hashes: HashMap<Sha256dHash, Value>, // ScriptHash -> StatusHash
+    status_hashes: HashMap<Sha256dHash, Subscription>,
     // Shared with the connection reaper (via a Weak), which enforces the
     // maximum connection age by shutting the socket down at the deadline.
     stream: Arc<TcpStream>,
@@ -403,8 +433,13 @@ impl Connection {
         let status_hash = get_status_hash(history_txids, &self.query)
             .map_or(Value::Null, |h| json!(h.to_lower_hex_string()));
 
-        if let None = self.status_hashes.insert(script_hash, status_hash.clone()) {
-            self.stats.subscriptions.inc();
+        match self.status_hashes.get_mut(&script_hash) {
+            Some(subscription) => subscription.status_hash = status_hash.clone(),
+            None => {
+                self.status_hashes
+                    .insert(script_hash, Subscription::new(status_hash.clone()));
+                self.stats.subscriptions.inc();
+            }
         }
         Ok(status_hash)
     }
@@ -414,7 +449,8 @@ impl Connection {
 
         match self.status_hashes.remove(&script_hash) {
             None => Ok(json!(false)),
-            Some(_) => {
+            Some(subscription) => {
+                subscription.observe_end(&self.stats);
                 self.stats.subscriptions.dec();
                 Ok(json!(true))
             }
@@ -670,7 +706,7 @@ impl Connection {
     }
 
     #[trace]
-    fn update_subscriptions(&mut self) -> Result<Vec<Value>> {
+    fn update_subscriptions(&mut self) -> Result<Vec<(NotificationKind, Value)>> {
         let timer = self
             .stats
             .latency
@@ -683,24 +719,33 @@ impl Connection {
                 *last_entry = entry;
                 let hex_header = serialize_hex(last_entry.header());
                 let header = json!({"hex": hex_header, "height": last_entry.height()});
-                result.push(json!({
+                result.push((
+                    NotificationKind::Header,
+                    json!({
                     "jsonrpc": "2.0",
                     "method": "blockchain.headers.subscribe",
-                    "params": [header]}));
+                    "params": [header]}),
+                ));
             }
         }
-        for (script_hash, status_hash) in self.status_hashes.iter_mut() {
+        self.stats
+            .subscription_checks
+            .inc_by(self.status_hashes.len() as u64);
+        for (script_hash, subscription) in self.status_hashes.iter_mut() {
             let history_txids = get_history(&self.query, &script_hash[..], self.txs_limit)?;
             let new_status_hash = get_status_hash(history_txids, &self.query)
                 .map_or(Value::Null, |h| json!(h.to_lower_hex_string()));
-            if new_status_hash == *status_hash {
+            if new_status_hash == subscription.status_hash {
                 continue;
             }
-            result.push(json!({
+            result.push((
+                NotificationKind::ScriptHash(*script_hash),
+                json!({
                 "jsonrpc": "2.0",
                 "method": "blockchain.scripthash.subscribe",
-                "params": [script_hash, new_status_hash]}));
-            *status_hash = new_status_hash;
+                "params": [script_hash, new_status_hash]}),
+            ));
+            subscription.status_hash = new_status_hash;
         }
         timer.observe_duration();
         Ok(result)
@@ -763,13 +808,23 @@ impl Connection {
                     let values = self
                         .update_subscriptions()
                         .chain_err(|| "failed to update subscriptions")?;
-                    for value in &values {
+                    for (notification, value) in &values {
                         write_to_client(
                             &stream,
                             write_timeout,
                             &stats.client_write_timeouts,
                             |writer| response_writer.send_notification(writer, value),
                         )?;
+                        match notification {
+                            NotificationKind::Header => stats.header_notifications_sent.inc(),
+                            NotificationKind::ScriptHash(script_hash) => {
+                                stats.scripthash_notifications_sent.inc();
+                                if let Some(subscription) = self.status_hashes.get_mut(script_hash)
+                                {
+                                    subscription.notifications += 1;
+                                }
+                            }
+                        }
                     }
                 }
                 Message::Done => return Ok(()),
@@ -952,6 +1007,9 @@ impl Connection {
         self.stats
             .subscriptions
             .sub(self.status_hashes.len() as i64);
+        for subscription in self.status_hashes.values() {
+            subscription.observe_end(&self.stats);
+        }
 
         debug!("[{}] shutting down connection", self.addr);
         conditionally_log_rpc_event!(self, json!({ "event": "connection_closed" }));
@@ -1257,6 +1315,11 @@ struct Stats {
     client_write_timeouts: Counter,
     checkpoint_proof_rejects: CounterVec,
     connection_errors: CounterVec,
+    header_notifications_sent: Counter,
+    scripthash_notifications_sent: Counter,
+    subscription_checks: Counter,
+    subscription_notifications: Histogram,
+    subscription_lifetime: Histogram,
 }
 
 impl RPC {
@@ -1370,6 +1433,14 @@ impl RPC {
         metrics: &Metrics,
         salt_rwlock: Arc<RwLock<String>>,
     ) -> RPC {
+        // Both type series are created here, so they are exported at 0 from startup.
+        let notifications_sent = metrics.counter_vec(
+            MetricOpts::new(
+                "electrum_notifications_sent_total",
+                "Subscription notifications written to Electrum clients, by type",
+            ),
+            &["type"],
+        );
         let stats = Arc::new(Stats {
             latency: metrics.histogram_vec(
                 HistogramOpts::new("electrum_rpc", "Electrum RPC latency (seconds)"),
@@ -1406,6 +1477,28 @@ impl RPC {
                      (fd_limit, accept_error, socket_error, spawn_error)",
                 ),
                 &["reason"],
+            ),
+            header_notifications_sent: notifications_sent.with_label_values(&["header"]),
+            scripthash_notifications_sent: notifications_sent.with_label_values(&["scripthash"]),
+            subscription_checks: metrics.counter(MetricOpts::new(
+                "electrum_subscription_checks_total",
+                "Scripthash subscription status checks made by periodic updates",
+            )),
+            subscription_notifications: metrics.histogram(
+                HistogramOpts::new(
+                    "electrum_subscription_notifications",
+                    "Notifications written per scripthash subscription, observed when it ends",
+                )
+                .buckets(vec![0.0, 1.0, 2.0, 5.0, 10.0, 50.0, 100.0, 1000.0]),
+            ),
+            subscription_lifetime: metrics.histogram(
+                HistogramOpts::new(
+                    "electrum_subscription_lifetime_seconds",
+                    "Duration of scripthash subscriptions, observed when they end",
+                )
+                .buckets(vec![
+                    1.0, 10.0, 60.0, 300.0, 900.0, 3600.0, 14400.0, 86400.0, 604800.0,
+                ]),
             ),
         });
         stats.clients.set(0);
