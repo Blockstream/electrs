@@ -24,7 +24,7 @@ use elements::encode::{deserialize, serialize_hex};
 use electrs_macros::trace;
 
 use crate::chain::{Block, BlockHash, BlockHeader, Network, Transaction, Txid, Wtxid};
-use crate::metrics::{CounterVec, HistogramOpts, HistogramVec, MetricOpts, Metrics};
+use crate::metrics::{CounterVec, Gauge, HistogramOpts, HistogramVec, MetricOpts, Metrics};
 use crate::signal::Waiter;
 use crate::util::{HeaderList, DEFAULT_BLOCKHASH};
 
@@ -51,7 +51,8 @@ lazy_static! {
         env::var("DAEMON_CONN_RECYCLE_COOLDOWN").map_or(30, |s| s.parse().unwrap())
     );
     // Maximum number of daemon RPCs made on behalf of API clients (transaction broadcast
-    // and package submission) that may be in flight at once. These endpoints are reachable
+    // and package submission) that this process may have in flight at once. Instances
+    // sharing one daemon each have their own cap. These endpoints are reachable
     // anonymously, so this is what bounds how many threads a slow or wedged daemon can
     // park. Kept well below bitcoind's own rpcthreads/rpcworkqueue so client traffic
     // cannot starve the indexer of daemon capacity. A call abandoned on timeout keeps its
@@ -950,16 +951,13 @@ impl Connection {
         // back on the way out and leave the socket as `configure_stream` set it.
         let restore = self.rx.get_ref().read_timeout().ok().flatten();
         let result = self.read_response(deadline);
-        if result.is_ok() {
-            self.awaiting_response = false;
-        }
         let _ = self.rx.get_ref().set_read_timeout(restore);
         result
     }
 
-    fn read_response(&mut self, deadline: Instant) -> Result<HttpResponse> {
+    /// Read the status line, which is the proof that the daemon has handled the request.
+    fn read_status_line(&mut self, deadline: Instant) -> Result<String> {
         self.read_timed_out = false;
-        // TODO: use proper HTTP parser.
         let status = read_line_bounded(
             &mut self.rx,
             *DAEMON_MAX_HEADER_LINE_BYTES,
@@ -970,6 +968,12 @@ impl Connection {
             ErrorKind::Connection("disconnected from daemon while receiving".to_owned())
         })?;
         self.awaiting_response = false;
+        Ok(status)
+    }
+
+    fn read_response(&mut self, deadline: Instant) -> Result<HttpResponse> {
+        // TODO: use proper HTTP parser.
+        let status = self.read_status_line(deadline)?;
 
         let mut headers = HashMap::new();
         let mut header_count = 0usize;
@@ -1219,6 +1223,7 @@ pub struct Daemon {
     conn_recycle: CounterVec,
     proxy_rpc: CounterVec,
     proxy_rpc_abandoned: CounterVec,
+    proxy_rpc_abandoned_held: Gauge,
 }
 
 impl Daemon {
@@ -1287,6 +1292,10 @@ impl Daemon {
                 ),
                 &["result"],
             ),
+            proxy_rpc_abandoned_held: metrics.gauge(MetricOpts::new(
+                "daemon_rpc_proxied_abandoned_held",
+                "Client RPC slots currently held by abandoned daemon RPCs",
+            )),
             conn_recycle: metrics.counter_vec(
                 MetricOpts::new(
                     "daemon_rpc_conn_recycled",
@@ -1346,6 +1355,7 @@ impl Daemon {
             conn_recycle: self.conn_recycle.clone(),
             proxy_rpc: self.proxy_rpc.clone(),
             proxy_rpc_abandoned: self.proxy_rpc_abandoned.clone(),
+            proxy_rpc_abandoned_held: self.proxy_rpc_abandoned_held.clone(),
         })
     }
 
@@ -1511,11 +1521,15 @@ impl Daemon {
     ///
     /// bitcoind does not drop a request when its client disconnects, so a call abandoned
     /// before the daemon started answering keeps its slot: a background thread waits on the
-    /// same connection until the reply arrives (the request finished on that same node), the
+    /// same connection until the reply starts (the request finished on that same node), the
     /// connection closes, or DAEMON_READ_TIMEOUT passes. Without this, every timeout would
     /// free a slot while leaving work behind in the daemon's queue. Past DAEMON_READ_TIMEOUT,
     /// or if a proxy in between drops the idle connection, the slot is freed without that
     /// proof and counted as `expired`/`closed` in `daemon_rpc_proxied_abandoned`.
+    ///
+    /// This includes a timed out handshake. At -rpcmaxconnections its socket may be accepted
+    /// ahead of the indexer's, but there are at most `proxy_limit` of those, whereas freeing
+    /// the slot would let every further attempt queue one more `uptime`.
     #[trace(method = %method)]
     fn request_proxied(&self, method: &str, params: Value) -> Result<Value> {
         self.request_proxied_with_timeouts(
@@ -1562,11 +1576,13 @@ impl Daemon {
         {
             let mut conn = conn.unwrap();
             let abandoned = self.proxy_rpc_abandoned.clone();
+            let held = self.proxy_rpc_abandoned_held.clone();
+            held.inc();
             match std::thread::Builder::new()
                 .name("daemon-proxy-response".to_owned())
                 .spawn(move || {
                     let deadline = Instant::now() + background_timeout;
-                    let _ = conn.read_response_by(deadline);
+                    let _ = conn.read_status_line(deadline);
                     if !conn.awaiting_response {
                         abandoned.with_label_values(&["answered"]).inc();
                         debug!("abandoned client daemon RPC started answering");
@@ -1585,10 +1601,12 @@ impl Daemon {
                         );
                     }
                     drop(conn);
+                    held.dec();
                     drop(permit);
                 }) {
                 Ok(_) => self.proxy_rpc_abandoned.with_label_values(&["held"]).inc(),
                 Err(err) => {
+                    self.proxy_rpc_abandoned_held.dec();
                     self.proxy_rpc_abandoned
                         .with_label_values(&["spawn_failed"])
                         .inc();
@@ -2073,7 +2091,7 @@ mod tests {
     };
     use crate::chain::Network;
     use crate::errors::{Error, ErrorKind, Result};
-    use crate::metrics::{CounterVec, HistogramOpts, HistogramVec, MetricOpts};
+    use crate::metrics::{CounterVec, Gauge, HistogramOpts, HistogramVec, MetricOpts};
     use crate::signal::Waiter;
     use error_chain::ChainedError;
     use serde_json::json;
@@ -2716,10 +2734,11 @@ mod tests {
             proxy_rpc: CounterVec::new(MetricOpts::new("test_proxied", "test"), &["result"])
                 .unwrap(),
             proxy_rpc_abandoned: CounterVec::new(
-                MetricOpts::new("daemon_rpc_proxied_abandoned", "test"),
+                MetricOpts::new("test_proxied_abandoned", "test"),
                 &["result"],
             )
             .unwrap(),
+            proxy_rpc_abandoned_held: Gauge::new("test_proxied_abandoned_held", "test").unwrap(),
         }
     }
 
@@ -3341,6 +3360,15 @@ mod tests {
         assert!(waiter.join().unwrap());
     }
 
+    /// The peer may close with part of our reply unread, which resets the connection.
+    fn assert_peer_closed(socket: &mut impl Read) {
+        match socket.read(&mut [0; 1]) {
+            Ok(0) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => {}
+            other => panic!("the connection is still open: {:?}", other),
+        }
+    }
+
     fn assert_abandoned_counts(
         daemon: &Daemon,
         held: u64,
@@ -3365,6 +3393,10 @@ mod tests {
                 result
             );
         }
+        assert_eq!(
+            daemon.proxy_rpc_abandoned_held.get() as u64,
+            held - answered - expired - closed
+        );
     }
 
     fn fake_proxied_daemon(
@@ -3458,14 +3490,15 @@ mod tests {
     }
 
     #[test]
-    fn proxied_background_partial_response_counts_as_answered() {
+    fn proxied_background_stalled_response_releases_slot() {
         let (reply_tx, reply_rx) = std::sync::mpsc::channel();
         let (daemon, server) = fake_proxied_daemon(move |mut socket| {
             reply_rx.recv_timeout(secs(5)).unwrap();
             socket
                 .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n")
                 .unwrap();
-            // Close without the declared body after the background reader gets a status.
+            // Never send the body, and keep the socket open until the client closes it.
+            assert_peer_closed(&mut socket);
         });
         let err = daemon
             .request_proxied_with_timeouts(
@@ -3473,16 +3506,17 @@ mod tests {
                 json!([]),
                 secs(0),
                 millis(150),
-                secs(2),
+                secs(30),
             )
             .unwrap_err();
         assert!(matches!(err.kind(), ErrorKind::DaemonUnavailable(_)));
+        assert_eq!(daemon.proxy_rpc_abandoned_held.get(), 1);
         reply_tx.send(()).unwrap();
         drop(
             daemon
                 .proxy_limit
-                .acquire(secs(2))
-                .expect("partial background response kept the slot"),
+                .acquire(secs(1))
+                .expect("a stalled response body kept the slot"),
         );
         assert_abandoned_counts(&daemon, 1, 1, 0, 0);
         drop(daemon);
@@ -3556,16 +3590,15 @@ mod tests {
             finish_rx.recv_timeout(secs(5)).unwrap();
             if !eof {
                 let body = json!({"result": 42, "error": null, "id": request["id"]}).to_string();
-                write!(
-                    socket,
+                let response = format!(
                     "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{}",
                     body.len(),
                     body
-                )
-                .unwrap();
+                );
+                socket.write_all(response.as_bytes()).unwrap();
                 // The background reader must close this connection after the reply.
                 socket.set_read_timeout(Some(secs(1))).unwrap();
-                assert_eq!(reader.read(&mut [0; 1]).unwrap(), 0);
+                assert_peer_closed(&mut reader);
                 closed_tx.send(()).unwrap();
             }
             drop((reader, socket));
@@ -3647,6 +3680,52 @@ mod tests {
     #[test]
     fn proxied_handshake_timeout_holds_slot_until_same_connection_reply() {
         check_proxied_timeout(true, false, false);
+    }
+
+    #[test]
+    fn held_handshake_does_not_block_a_fresh_indexer_socket_at_the_connection_cap() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let config = config_for(listener.local_addr().unwrap());
+        let server = single_slot_daemon(listener, 3, secs(4));
+        let daemon = daemon_for(config);
+
+        // The indexer's socket has the only connection slot, so this one is never accepted.
+        let err = daemon
+            .request_proxied_with_timeouts(
+                "sendrawtransaction",
+                json!([]),
+                secs(0),
+                millis(150),
+                secs(30),
+            )
+            .unwrap_err();
+        assert!(matches!(err.kind(), ErrorKind::DaemonUnavailable(_)));
+        assert_eq!(daemon.proxy_rpc_abandoned_held.get(), 1);
+
+        // The fresh indexer socket queues behind the held one.
+        let started = Instant::now();
+        let mut conn = daemon.conn.lock().unwrap();
+        conn.replace().unwrap();
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < secs(2),
+            "the held socket kept the connection slot, took {:?}",
+            elapsed
+        );
+        assert_serves_getblockcount(&mut conn);
+        drop(conn);
+        drop(daemon.proxy_limit.acquire(secs(2)).unwrap());
+        assert_abandoned_counts(&daemon, 1, 1, 0, 0);
+        drop(daemon);
+
+        assert_eq!(
+            server.join().unwrap(),
+            vec![
+                vec!["uptime"],
+                vec!["uptime"],
+                vec!["uptime", "getblockcount"]
+            ]
+        );
     }
 
     #[test]
