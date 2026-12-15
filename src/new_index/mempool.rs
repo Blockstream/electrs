@@ -582,7 +582,7 @@ impl Mempool {
         if self.revision() != revision {
             return Ok(Submission::MempoolChanged);
         }
-        let evicted = self.conflicts_and_descendants(&txs)?;
+        let evicted = self.conflicts_and_descendants(&txs);
         let prevouts = self.resolve_prevouts(&txs, &evicted)?;
         self.remove(evicted.iter().collect());
         self.add(txs, &prevouts);
@@ -737,22 +737,13 @@ impl Mempool {
         self.revision += 1;
     }
 
-    fn conflicts_and_descendants(&self, txs: &HashMap<Txid, Transaction>) -> Result<HashSet<Txid>> {
-        let mut incoming_spends = HashMap::new();
+    /// The indexed transactions that `txs` replace, with all their indexed descendants. Like the
+    /// periodic sync, this trusts the daemon's batch: transactions accepted together never
+    /// conflict with each other.
+    fn conflicts_and_descendants(&self, txs: &HashMap<Txid, Transaction>) -> HashSet<Txid> {
         let mut evicted = HashSet::new();
         for (txid, tx) in txs {
-            for input in tx.input.iter().filter(|input| spends_outpoint(input)) {
-                // Defensive: the daemon never accepts two transactions that spend the same
-                // outpoint together, so this only fails on inconsistent input.
-                if let Some(other) = incoming_spends.insert(spend_key(input), *txid) {
-                    ensure!(
-                        other == *txid,
-                        "submitted transactions {} and {} both spend {}",
-                        other,
-                        txid,
-                        input.previous_output
-                    );
-                }
+            for input in &tx.input {
                 if let Some(indexed) = self.indexed_spender(input) {
                     if indexed != *txid {
                         evicted.insert(indexed);
@@ -777,7 +768,7 @@ impl Mempool {
                 }
             }
         }
-        Ok(evicted)
+        evicted
     }
 
     /// The indexed transaction that spends the same outpoint as `txin`, if any. Peg-in inputs
@@ -1190,25 +1181,6 @@ impl Mempool {
     }
 }
 
-/// Whether `txin` spends an outpoint that another transaction could also spend: a prevout on
-/// this chain, or (on Elements) a parent-chain outpoint claimed by a peg-in.
-fn spends_outpoint(txin: &TxIn) -> bool {
-    #[cfg(feature = "liquid")]
-    if txin.is_pegin {
-        return true;
-    }
-    has_prevout(txin)
-}
-
-/// The outpoint spent by `txin`, tagged with whether it is a parent-chain peg-in outpoint, so
-/// it cannot collide with an outpoint on this chain.
-fn spend_key(txin: &TxIn) -> (bool, OutPoint) {
-    #[cfg(feature = "liquid")]
-    return (txin.is_pegin, txin.previous_output);
-    #[cfg(not(feature = "liquid"))]
-    return (false, txin.previous_output);
-}
-
 /// Remove `roots` and every transaction in `txs_map` that descends from them, returning the
 /// removed txids.
 fn drop_with_batch_descendants(
@@ -1446,7 +1418,7 @@ mod tests {
         // A submitted claim replaces the indexed claim and its descendants.
         let submitted = HashMap::from([(b.txid(), b.clone())]);
         assert_eq!(
-            mempool.conflicts_and_descendants(&submitted)?,
+            mempool.conflicts_and_descendants(&submitted),
             HashSet::from([a.txid(), child.txid()])
         );
 
