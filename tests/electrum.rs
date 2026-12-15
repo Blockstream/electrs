@@ -473,6 +473,7 @@ fn test_electrum_scripthash_get_mempool() -> Result<()> {
     Ok(())
 }
 
+#[cfg(not(feature = "liquid"))]
 fn electrum_scripthash(addr: &Address) -> String {
     use bitcoin::hashes::{sha256, Hash};
     use bitcoin::hex::DisplayHex;
@@ -482,19 +483,7 @@ fn electrum_scripthash(addr: &Address) -> String {
     hash.to_lower_hex_string()
 }
 
-fn read_line(stream: &mut TcpStream) -> String {
-    let mut result = vec![];
-    loop {
-        let mut buf = [0u8];
-        stream.read_exact(&mut buf).unwrap();
-        if buf[0] == b'\n' {
-            break;
-        }
-        result.push(buf[0]);
-    }
-    std::str::from_utf8(&result).unwrap().to_string()
-}
-
+#[cfg(not(feature = "liquid"))]
 fn wait_until(mut condition: impl FnMut() -> bool) {
     for _ in 0..50 {
         if condition() {
@@ -507,8 +496,8 @@ fn wait_until(mut condition: impl FnMut() -> bool) {
 
 /// Test the subscription metrics: notifications written, status checks, and the
 /// per-subscription notification count and lifetime recorded when a subscription ends
-#[cfg_attr(not(feature = "liquid"), test)]
-#[cfg_attr(feature = "liquid", allow(dead_code))]
+#[cfg(not(feature = "liquid"))]
+#[test]
 fn test_electrum_subscription_metrics() -> Result<()> {
     let (electrum_server, electrum_addr, mut tester) = common::init_electrum_tester()?;
 
@@ -526,6 +515,9 @@ fn test_electrum_subscription_metrics() -> Result<()> {
     };
 
     let mut stream = TcpStream::connect(electrum_addr).unwrap();
+    stream
+        .set_read_timeout(Some(std::time::Duration::from_secs(10)))
+        .unwrap();
     write_and_read(
         &mut stream,
         &request("blockchain.scripthash.subscribe", &funded, 1),
@@ -537,7 +529,7 @@ fn test_electrum_subscription_metrics() -> Result<()> {
     assert_eq!(tester.gauge_value("electrum_subscriptions"), 2.0);
     assert_eq!(scripthash_notifications(&tester), 0.0);
     assert_eq!(
-        tester.labeled_counter_value("electrum_notifications_sent_total", "type", "headers"),
+        tester.labeled_counter_value("electrum_notifications_sent_total", "type", "header"),
         0.0
     );
 
@@ -579,11 +571,16 @@ fn test_electrum_subscription_metrics() -> Result<()> {
 
     // closing the connection ends the remaining subscription, which received nothing
     drop(stream);
+    // the lifetime histogram is recorded after the notifications histogram
     wait_until(|| {
         tester
             .histogram_snapshot("electrum_subscription_notifications")
             .0
             == 2
+            && tester
+                .histogram_snapshot("electrum_subscription_lifetime_seconds")
+                .0
+                == 2
     });
     let (count, sum, buckets) = tester.histogram_snapshot("electrum_subscription_notifications");
     assert_eq!((count, sum), (2, 1.0));

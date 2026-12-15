@@ -168,15 +168,6 @@ enum NotificationKind {
     ScriptHash(Sha256dHash),
 }
 
-impl NotificationKind {
-    fn label(&self) -> &'static str {
-        match self {
-            NotificationKind::Header => "headers",
-            NotificationKind::ScriptHash(_) => "scripthash",
-        }
-    }
-}
-
 macro_rules! conditionally_log_rpc_event {
     ($self:ident, $event:expr) => {
         if $self.rpc_logging.enabled {
@@ -737,8 +728,10 @@ impl Connection {
                 ));
             }
         }
+        self.stats
+            .subscription_checks
+            .inc_by(self.status_hashes.len() as u64);
         for (script_hash, subscription) in self.status_hashes.iter_mut() {
-            self.stats.subscription_checks.inc();
             let history_txids = get_history(&self.query, &script_hash[..], self.txs_limit)?;
             let new_status_hash = get_status_hash(history_txids, &self.query)
                 .map_or(Value::Null, |h| json!(h.to_lower_hex_string()));
@@ -822,13 +815,14 @@ impl Connection {
                             &stats.client_write_timeouts,
                             |writer| response_writer.send_notification(writer, value),
                         )?;
-                        stats
-                            .notifications_sent
-                            .with_label_values(&[notification.label()])
-                            .inc();
-                        if let NotificationKind::ScriptHash(script_hash) = notification {
-                            if let Some(subscription) = self.status_hashes.get_mut(script_hash) {
-                                subscription.notifications += 1;
+                        match notification {
+                            NotificationKind::Header => stats.header_notifications_sent.inc(),
+                            NotificationKind::ScriptHash(script_hash) => {
+                                stats.scripthash_notifications_sent.inc();
+                                if let Some(subscription) = self.status_hashes.get_mut(script_hash)
+                                {
+                                    subscription.notifications += 1;
+                                }
                             }
                         }
                     }
@@ -1321,7 +1315,8 @@ struct Stats {
     client_write_timeouts: Counter,
     checkpoint_proof_rejects: CounterVec,
     connection_errors: CounterVec,
-    notifications_sent: CounterVec,
+    header_notifications_sent: Counter,
+    scripthash_notifications_sent: Counter,
     subscription_checks: Counter,
     subscription_notifications: Histogram,
     subscription_lifetime: Histogram,
@@ -1438,6 +1433,14 @@ impl RPC {
         metrics: &Metrics,
         salt_rwlock: Arc<RwLock<String>>,
     ) -> RPC {
+        // Both type series are created here, so they are exported at 0 from startup.
+        let notifications_sent = metrics.counter_vec(
+            MetricOpts::new(
+                "electrum_notifications_sent_total",
+                "Subscription notifications written to Electrum clients, by type",
+            ),
+            &["type"],
+        );
         let stats = Arc::new(Stats {
             latency: metrics.histogram_vec(
                 HistogramOpts::new("electrum_rpc", "Electrum RPC latency (seconds)"),
@@ -1475,13 +1478,8 @@ impl RPC {
                 ),
                 &["reason"],
             ),
-            notifications_sent: metrics.counter_vec(
-                MetricOpts::new(
-                    "electrum_notifications_sent_total",
-                    "Subscription notifications written to Electrum clients, by type",
-                ),
-                &["type"],
-            ),
+            header_notifications_sent: notifications_sent.with_label_values(&["header"]),
+            scripthash_notifications_sent: notifications_sent.with_label_values(&["scripthash"]),
             subscription_checks: metrics.counter(MetricOpts::new(
                 "electrum_subscription_checks_total",
                 "Scripthash subscription status checks made by periodic updates",
@@ -1508,9 +1506,6 @@ impl RPC {
         // Export both reason series at 0 so rate() and alerts see them before the first rejection.
         for reason in ["concurrency", "memory"] {
             stats.checkpoint_proof_rejects.with_label_values(&[reason]);
-        }
-        for notification in ["headers", "scripthash"] {
-            stats.notifications_sent.with_label_values(&[notification]);
         }
 
         let notification = Channel::unbounded();
