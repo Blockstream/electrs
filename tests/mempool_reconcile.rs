@@ -3,8 +3,8 @@
 //! broadcast_raw() and submit_package() index accepted transactions immediately, outside the
 //! periodic sync. These tests check that a submitted replacement evicts the transactions it
 //! replaces along with their descendants, that a replacement which cannot be indexed leaves the
-//! view untouched, and that a periodic sync whose daemon snapshot predates a local submission
-//! does not undo or double-apply it.
+//! view untouched, that a periodic sync evicts before it fetches, and that a sync whose daemon
+//! snapshot predates a local submission does not undo or double-apply it.
 #![cfg(not(feature = "liquid"))]
 
 use std::net;
@@ -346,7 +346,7 @@ fn test_unindexable_replacement_leaves_view_untouched() -> Result<()> {
 }
 
 #[test]
-fn test_stale_sync_skips_evictions_already_applied() -> Result<()> {
+fn test_sync_evicts_before_fetching() -> Result<()> {
     let (rest_handle, rest_addr, mut tester) = common::init_rest_tester().unwrap();
     let (coin, _) = confirmed_coin(&mut tester)?;
 
@@ -356,28 +356,73 @@ fn test_stale_sync_skips_evictions_already_applied() -> Result<()> {
     node_broadcast(&tester, &child)?;
     tester.sync()?;
 
-    // bitcoind replaces A, and a sync snapshots that (evict A and its child, fetch B)...
+    // bitcoind replaces A. A sync evicts A and its child as soon as it has diffed the txid
+    // lists, so they are gone even when the fetch of B ends with TipMoved.
     let b = spend(&tester, &[&coin], 50_000)?;
     node_broadcast(&tester, &b)?;
-    let snapshot = fetch_snapshot(&tester)?;
-
-    // ...but before it applies, the same replacement arrives through electrs and is
-    // reconciled locally, evicting A and its child first.
-    rest_broadcast(rest_addr, &b)?;
+    let stale_tip = tester.get_block_hash(0)?;
+    assert!(matches!(
+        Mempool::fetch_snapshot(tester.mempool(), tester.daemon(), &stale_tip)?,
+        SnapshotFetch::Done(MempoolSyncStatus::TipMoved)
+    ));
     assert_gone(rest_addr, &a)?;
     assert_gone(rest_addr, &child)?;
 
-    // Applying the stale snapshot must neither remove them twice nor index B twice.
+    // B arrives through electrs between a snapshot that fetched it and its apply. Applying
+    // the stale snapshot must not index B twice.
+    let snapshot = fetch_snapshot(&tester)?;
+    rest_broadcast(rest_addr, &b)?;
+    assert_unconfirmed(rest_addr, &b)?;
     assert_eq!(
         Mempool::apply(tester.mempool(), snapshot),
         MempoolSyncStatus::Synced
     );
-    assert_gone(rest_addr, &a)?;
-    assert_gone(rest_addr, &child)?;
     assert_unconfirmed(rest_addr, &b)?;
+    assert_eq!(history_txids(rest_addr, &b.addr)?, vec![b.txid.to_string()]);
     assert_spent_by(rest_addr, &coin, &b.txid)?;
 
     tester.sync()?;
+    assert_unconfirmed(rest_addr, &b)?;
+
+    rest_handle.stop();
+    Ok(())
+}
+
+#[test]
+fn test_stale_sync_defers_children_of_replaced_parents() -> Result<()> {
+    let (rest_handle, rest_addr, mut tester) = common::init_rest_tester().unwrap();
+    let (coin, _) = confirmed_coin(&mut tester)?;
+
+    let parent = spend(&tester, &[&coin], 1_000)?;
+    node_broadcast(&tester, &parent)?;
+    tester.sync()?;
+
+    // The parent's child reaches bitcoind without electrs, and a sync snapshot fetches it...
+    let child = spend(&tester, &[&parent.out], 1_000)?;
+    node_broadcast(&tester, &child)?;
+    let snapshot = fetch_snapshot(&tester)?;
+
+    // ...then B replaces the parent through electrs before the snapshot applies.
+    let b = spend(&tester, &[&coin], 50_000)?;
+    rest_broadcast(rest_addr, &b)?;
+    assert_gone(rest_addr, &parent)?;
+
+    // The child's parent is missing because of a newer local write, not an indexing failure,
+    // so the child is deferred without counting a failed sync.
+    let failures = tester.counter_value("mempool_sync_failed_to_index");
+    assert_eq!(
+        Mempool::apply(tester.mempool(), snapshot),
+        MempoolSyncStatus::Synced
+    );
+    assert_eq!(
+        tester.counter_value("mempool_sync_failed_to_index"),
+        failures
+    );
+    assert_gone(rest_addr, &child)?;
+    assert_unconfirmed(rest_addr, &b)?;
+
+    tester.sync()?;
+    assert_gone(rest_addr, &child)?;
     assert_unconfirmed(rest_addr, &b)?;
 
     rest_handle.stop();
