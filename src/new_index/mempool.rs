@@ -222,8 +222,9 @@ impl Mempool {
                 let deferred = metrics.counter_vec(
                     MetricOpts::new(
                         "mempool_submissions_deferred",
-                        "# of transactions accepted by the daemon through electrs but not indexed \
-                         locally until the next mempool sync, by reason (mempool_changed, failed)",
+                        "# of submissions (a package counts once) accepted by the daemon through \
+                         electrs but not indexed locally until the next mempool sync, by reason \
+                         (mempool_changed, failed)",
                     ),
                     &["reason"],
                 );
@@ -991,6 +992,13 @@ impl Mempool {
         // Capture the local view before the daemon snapshot. Transactions indexed locally after
         // this point (by broadcast_raw()/submit_package()) are never in `evicted_txids`, and
         // apply_snapshot() revalidates the fetched ones against the state current at apply time.
+        //
+        // This leaves a window until the next sync: if a transaction L is submitted during
+        // getmempooltxids() and F replaces it in bitcoind (not through electrs) before the
+        // snapshot is taken, L is not evicted and F is deferred as conflicting with L. It cannot
+        // be told apart from L being submitted after the snapshot, which must not be evicted.
+        // Retaking the snapshot whenever the revision moved would not help: on a busy node it
+        // moves during almost every call.
         let (count, indexed_txids) = {
             let mempool = mempool.read().unwrap();
             (mempool.count.clone(), mempool.txids_set())
@@ -1366,6 +1374,32 @@ mod tests {
         let revision = mempool.read().unwrap().revision();
         Mempool::ensure_txs_at(mempool, tester.daemon(), &[txid], HashMap::new(), revision)?;
         assert!(mempool.read().unwrap().lookup_txn(&txid).is_some());
+        Ok(())
+    }
+
+    /// The revision check under the write lock rejects a submission whose local view changed
+    /// after the missing transactions were fetched, which the check before the fetch cannot see.
+    #[test]
+    fn test_add_submitted_rejects_stale_revision() -> common::Result<()> {
+        let tester = common::TestRunner::new()?;
+        let addr = tester.newaddress()?;
+        let txid: String = tester
+            .node_client()
+            .call("sendtoaddress", &[addr.to_string().into(), json!(1.0)])?;
+        let txid: Txid = txid.parse().unwrap();
+        let tx = tester.daemon().getmempooltx(&txid)?;
+        let mut mempool = tester.mempool().write().unwrap();
+
+        let revision = mempool.revision();
+        mempool.revision += 1;
+        let result = mempool.add_submitted(HashMap::from([(txid, tx.clone())]), revision);
+        assert!(matches!(result, Ok(Submission::MempoolChanged)));
+        assert!(mempool.lookup_txn(&txid).is_none());
+
+        let revision = mempool.revision();
+        let result = mempool.add_submitted(HashMap::from([(txid, tx)]), revision);
+        assert!(matches!(result, Ok(Submission::Indexed)));
+        assert!(mempool.lookup_txn(&txid).is_some());
         Ok(())
     }
 

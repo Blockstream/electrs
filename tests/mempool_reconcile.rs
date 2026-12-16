@@ -1,4 +1,4 @@
-//! Replacement reconciliation in the local mempool view (issue #236).
+//! Replacement reconciliation in the local mempool view.
 //!
 //! broadcast_raw() and submit_package() index accepted transactions immediately, outside the
 //! periodic sync. These tests check that a submitted replacement evicts the transactions it

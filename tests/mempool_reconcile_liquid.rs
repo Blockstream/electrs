@@ -1,7 +1,8 @@
-//! Replacement reconciliation of the Liquid mempool asset indexes (issue #236).
+//! Replacement reconciliation of the Liquid mempool asset indexes.
 //!
-//! A submitted replacement must evict the replaced transaction from `asset_history` (issuance
-//! and burn entries) and `asset_issuance` too, not only from the scripthash indexes.
+//! A submitted replacement must evict the replaced transaction and its descendants from
+//! `asset_history` (issuance and burn entries) and `asset_issuance` too, not only from the
+//! scripthash indexes.
 #![cfg(feature = "liquid")]
 
 use std::net;
@@ -18,6 +19,7 @@ const RBF_SEQUENCE: u32 = 0xffff_fffd;
 const COIN_SAT: u64 = 1_000_000;
 const BURN_SAT: u64 = 10_000;
 const FEE_A_SAT: u64 = 2_000;
+const FEE_CHILD_SAT: u64 = 2_000;
 const FEE_B_SAT: u64 = 50_000;
 
 fn btc(sat: u64) -> Value {
@@ -37,6 +39,7 @@ struct Coin {
     txid: String,
     vout: u64,
     script_hex: String,
+    amount_sat: u64,
 }
 
 /// An explicit (unblinded) confirmed L-BTC output owned by the wallet, so transactions spending
@@ -64,6 +67,7 @@ fn explicit_coin(tester: &mut TestRunner) -> Result<Coin> {
         txid,
         vout: vout as u64,
         script_hex: out["scriptPubKey"]["hex"].as_str().unwrap().to_string(),
+        amount_sat: COIN_SAT,
     })
 }
 
@@ -77,7 +81,7 @@ fn sign(tester: &TestRunner, coin: &Coin, unsigned: &str) -> Result<Signed> {
         "txid": coin.txid,
         "vout": coin.vout,
         "scriptPubKey": coin.script_hex,
-        "amount": btc(COIN_SAT),
+        "amount": btc(coin.amount_sat),
     }]);
     let signed = rpc(
         tester,
@@ -99,6 +103,63 @@ fn create(tester: &TestRunner, coin: &Coin, outputs: Value) -> Result<String> {
         .as_str()
         .expect("raw hex")
         .to_string())
+}
+
+struct Issuance {
+    tx: Signed,
+    asset_id: String,
+    /// The explicit change output, spendable by a child.
+    change: Coin,
+}
+
+/// Spend `coin` into a transaction that issues a new asset and burns some L-BTC, so it lands in
+/// asset_issuance, in the new asset's history (issuance) and in the policy asset's history (burn).
+fn issue_and_burn(tester: &TestRunner, coin: &Coin, fee_sat: u64) -> Result<Issuance> {
+    let change_addr = unconfidential_address(tester)?;
+    let change_sat = coin.amount_sat - BURN_SAT - fee_sat;
+    let unsigned = create(
+        tester,
+        coin,
+        json!([
+            {change_addr.clone(): btc(change_sat)},
+            {"burn": btc(BURN_SAT)},
+            {"fee": btc(fee_sat)},
+        ]),
+    )?;
+    let issued = rpc(
+        tester,
+        "rawissueasset",
+        &[
+            json!(unsigned),
+            json!([{
+                "asset_amount": 10,
+                "asset_address": unconfidential_address(tester)?,
+                "blind": false,
+            }]),
+        ],
+    )?;
+    let issued = &issued[0];
+    let asset_id = issued["asset"].as_str().expect("asset id").to_string();
+    let tx = sign(tester, coin, issued["hex"].as_str().expect("issuance hex"))?;
+    let decoded = rpc(tester, "decoderawtransaction", &[json!(tx.hex)])?;
+    let (vout, out) = decoded["vout"]
+        .as_array()
+        .expect("vouts")
+        .iter()
+        .enumerate()
+        .find(|(_, out)| out["scriptPubKey"]["address"].as_str() == Some(change_addr.as_str()))
+        .expect("change output");
+    let change = Coin {
+        txid: tx.txid.clone(),
+        vout: vout as u64,
+        script_hex: out["scriptPubKey"]["hex"].as_str().unwrap().to_string(),
+        amount_sat: change_sat,
+    };
+    Ok(Issuance {
+        tx,
+        asset_id,
+        change,
+    })
 }
 
 fn status(rest_addr: net::SocketAddr, path: &str) -> Result<u16> {
@@ -137,48 +198,34 @@ fn test_liquid_replacement_evicts_asset_indexes() -> Result<()> {
         .to_string();
     let coin = explicit_coin(&mut tester)?;
 
-    // A issues a new asset and burns some L-BTC: it lands in asset_issuance, in the new
-    // asset's history (issuance) and in the policy asset's history (burn).
-    let change = COIN_SAT - BURN_SAT - FEE_A_SAT;
-    let unsigned = create(
-        &tester,
-        &coin,
-        json!([
-            {unconfidential_address(&tester)?: btc(change)},
-            {"burn": btc(BURN_SAT)},
-            {"fee": btc(FEE_A_SAT)},
-        ]),
-    )?;
-    let issued = rpc(
-        &tester,
-        "rawissueasset",
-        &[
-            json!(unsigned),
-            json!([{
-                "asset_amount": 10,
-                "asset_address": unconfidential_address(&tester)?,
-                "blind": false,
-            }]),
-        ],
-    )?;
-    let issued = &issued[0];
-    let asset_id = issued["asset"].as_str().expect("asset id").to_string();
-    let a = sign(
-        &tester,
-        &coin,
-        issued["hex"].as_str().expect("issuance hex"),
-    )?;
-    rpc(&tester, "sendrawtransaction", &[json!(a.hex)])?;
+    // A issues a new asset and burns some L-BTC, and its child C does the same with A's change,
+    // so both have entries in asset_issuance and in the asset histories.
+    let a = issue_and_burn(&tester, &coin, FEE_A_SAT)?;
+    rpc(&tester, "sendrawtransaction", &[json!(a.tx.hex)])?;
+    let c = issue_and_burn(&tester, &a.change, FEE_CHILD_SAT)?;
+    rpc(&tester, "sendrawtransaction", &[json!(c.tx.hex)])?;
     tester.sync()?;
 
+    let (asset_id, child_asset_id) = (a.asset_id.clone(), c.asset_id.clone());
+    let (a, c) = (a.tx, c.tx);
     assert_eq!(status(rest_addr, &format!("/asset/{}", asset_id))?, 200);
+    assert_eq!(
+        status(rest_addr, &format!("/asset/{}", child_asset_id))?,
+        200
+    );
     assert_eq!(
         asset_mempool_txids(rest_addr, &asset_id)?,
         vec![a.txid.clone()]
     );
-    assert!(asset_mempool_txids(rest_addr, &policy_asset)?.contains(&a.txid));
+    assert_eq!(
+        asset_mempool_txids(rest_addr, &child_asset_id)?,
+        vec![c.txid.clone()]
+    );
+    let policy_history = asset_mempool_txids(rest_addr, &policy_asset)?;
+    assert!(policy_history.contains(&a.txid));
+    assert!(policy_history.contains(&c.txid));
 
-    // B spends the same coin with no issuance or burn and replaces A through electrs.
+    // B spends the same coin with no issuance or burn and replaces A, and so C, through electrs.
     let unsigned = create(
         &tester,
         &coin,
@@ -195,8 +242,15 @@ fn test_liquid_replacement_evicts_asset_indexes() -> Result<()> {
     let assert_reconciled = || -> Result<()> {
         assert_eq!(status(rest_addr, &format!("/tx/{}", a.txid))?, 404);
         assert_eq!(status(rest_addr, &format!("/tx/{}", b.txid))?, 200);
+        assert_eq!(status(rest_addr, &format!("/tx/{}", c.txid))?, 404);
         assert_eq!(status(rest_addr, &format!("/asset/{}", asset_id))?, 404);
-        assert!(!asset_mempool_txids(rest_addr, &policy_asset)?.contains(&a.txid));
+        assert_eq!(
+            status(rest_addr, &format!("/asset/{}", child_asset_id))?,
+            404
+        );
+        let policy_history = asset_mempool_txids(rest_addr, &policy_asset)?;
+        assert!(!policy_history.contains(&a.txid));
+        assert!(!policy_history.contains(&c.txid));
         let outspend = get_json(
             rest_addr,
             &format!("/tx/{}/outspend/{}", coin.txid, coin.vout),
