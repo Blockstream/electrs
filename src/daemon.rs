@@ -24,7 +24,7 @@ use elements::encode::{deserialize, serialize_hex};
 use electrs_macros::trace;
 
 use crate::chain::{Block, BlockHash, BlockHeader, Network, Transaction, Txid, Wtxid};
-use crate::metrics::{CounterVec, HistogramOpts, HistogramVec, MetricOpts, Metrics};
+use crate::metrics::{CounterVec, Gauge, HistogramOpts, HistogramVec, MetricOpts, Metrics};
 use crate::signal::Waiter;
 use crate::util::{HeaderList, DEFAULT_BLOCKHASH};
 
@@ -51,10 +51,13 @@ lazy_static! {
         env::var("DAEMON_CONN_RECYCLE_COOLDOWN").map_or(30, |s| s.parse().unwrap())
     );
     // Maximum number of daemon RPCs made on behalf of API clients (transaction broadcast
-    // and package submission) that may be in flight at once. These endpoints are reachable
+    // and package submission) that this process may have in flight at once. Instances
+    // sharing one daemon each have their own cap. These endpoints are reachable
     // anonymously, so this is what bounds how many threads a slow or wedged daemon can
     // park. Kept well below bitcoind's own rpcthreads/rpcworkqueue so client traffic
-    // cannot starve the indexer of daemon capacity.
+    // cannot starve the indexer of daemon capacity. A call abandoned on timeout keeps its
+    // slot until the daemon starts answering, for at most DAEMON_READ_TIMEOUT (see
+    // `request_proxied`).
     static ref DAEMON_PROXY_MAX_CONCURRENCY: usize =
         env::var("DAEMON_PROXY_MAX_CONCURRENCY").map_or(8, |s| s.parse().unwrap());
     // Read/write timeout for client-proxied RPCs. Deliberately far shorter than
@@ -372,6 +375,8 @@ struct Connection {
     // only bounds a single read syscall, so a peer that keeps trickling bytes resets it
     // indefinitely and pins the calling thread.
     recv_budget: Duration,
+    awaiting_response: bool,
+    read_timed_out: bool,
     handshakes: CounterVec,
     #[cfg(not(feature = "liquid"))]
     fee_rate_estimator_supported: Option<bool>,
@@ -408,10 +413,13 @@ fn read_line_bounded(
     reader: &mut BufReader<TcpStream>,
     max_len: usize,
     deadline: Instant,
+    read_timed_out: &mut bool,
 ) -> Result<Option<String>> {
     let mut raw: Vec<u8> = Vec::new();
     loop {
+        *read_timed_out = false;
         if !arm_read_deadline(reader, deadline)? {
+            *read_timed_out = true;
             bail!(ErrorKind::Connection(format!(
                 "daemon response deadline exceeded while reading a line bytes_read='{}'",
                 raw.len()
@@ -429,7 +437,8 @@ fn read_line_bounded(
                         io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
                     ) =>
                 {
-                    continue
+                    *read_timed_out = true;
+                    continue;
                 }
                 Err(e) => {
                     return Err(e).chain_err(|| {
@@ -482,12 +491,15 @@ fn read_body_bounded(
     reader: &mut BufReader<TcpStream>,
     len: usize,
     deadline: Instant,
+    read_timed_out: &mut bool,
 ) -> Result<Vec<u8>> {
     // Grow into the buffer as bytes arrive rather than reserving `len` up front, so a large
     // declared length that is never delivered costs nothing.
     let mut body: Vec<u8> = Vec::with_capacity(len.min(64 * 1024));
     while body.len() < len {
+        *read_timed_out = false;
         if !arm_read_deadline(reader, deadline)? {
+            *read_timed_out = true;
             bail!(ErrorKind::Connection(format!(
                 "daemon response deadline exceeded while reading the body bytes_read='{}' expected_bytes='{}'",
                 body.len(),
@@ -506,7 +518,8 @@ fn read_body_bounded(
                         io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
                     ) =>
                 {
-                    continue
+                    *read_timed_out = true;
+                    continue;
                 }
                 Err(e) => {
                     return Err(e).chain_err(|| {
@@ -690,6 +703,8 @@ impl Connection {
             max_age,
             last_recycle_attempt: None,
             recv_budget,
+            awaiting_response: false,
+            read_timed_out: false,
             handshakes,
             #[cfg(not(feature = "liquid"))]
             fee_rate_estimator_supported: None,
@@ -919,7 +934,9 @@ impl Connection {
         );
         self.tx.write_all(msg.as_bytes()).chain_err(|| {
             ErrorKind::Connection("disconnected from daemon while sending".to_owned())
-        })
+        })?;
+        self.awaiting_response = true;
+        Ok(())
     }
 
     #[trace]
@@ -938,23 +955,39 @@ impl Connection {
         result
     }
 
+    /// Read the status line, which is the proof that the daemon has handled the request.
+    fn read_status_line(&mut self, deadline: Instant) -> Result<String> {
+        self.read_timed_out = false;
+        let status = read_line_bounded(
+            &mut self.rx,
+            *DAEMON_MAX_HEADER_LINE_BYTES,
+            deadline,
+            &mut self.read_timed_out,
+        )?
+        .chain_err(|| {
+            ErrorKind::Connection("disconnected from daemon while receiving".to_owned())
+        })?;
+        self.awaiting_response = false;
+        Ok(status)
+    }
+
     fn read_response(&mut self, deadline: Instant) -> Result<HttpResponse> {
         // TODO: use proper HTTP parser.
-        let status = read_line_bounded(&mut self.rx, *DAEMON_MAX_HEADER_LINE_BYTES, deadline)?
-            .chain_err(|| {
-                ErrorKind::Connection("disconnected from daemon while receiving".to_owned())
-            })?;
+        let status = self.read_status_line(deadline)?;
 
         let mut headers = HashMap::new();
         let mut header_count = 0usize;
         let mut header_bytes = 0usize;
         loop {
-            let line = read_line_bounded(&mut self.rx, *DAEMON_MAX_HEADER_LINE_BYTES, deadline)?
-                .chain_err(|| {
-                    ErrorKind::Connection(
-                        "disconnected from daemon while reading headers".to_owned(),
-                    )
-                })?;
+            let line = read_line_bounded(
+                &mut self.rx,
+                *DAEMON_MAX_HEADER_LINE_BYTES,
+                deadline,
+                &mut self.read_timed_out,
+            )?
+            .chain_err(|| {
+                ErrorKind::Connection("disconnected from daemon while reading headers".to_owned())
+            })?;
             if line.is_empty() {
                 break; // end of the header section, the body follows
             }
@@ -994,7 +1027,12 @@ impl Connection {
             )));
         }
 
-        let mut body = read_body_bounded(&mut self.rx, contents_length, deadline)?;
+        let mut body = read_body_bounded(
+            &mut self.rx,
+            contents_length,
+            deadline,
+            &mut self.read_timed_out,
+        )?;
         if body.len() != contents_length {
             bail!(ErrorKind::Connection(format!(
                 "truncated daemon response expected_bytes='{}' got_bytes='{}'",
@@ -1110,13 +1148,15 @@ impl BlockingSemaphore {
     /// Take a permit, waiting at most `wait_timeout` for one to be released. Returns `None`
     /// if none became available in time, so the caller can fail fast instead of queueing
     /// behind an unbounded backlog of requests to an unresponsive daemon.
-    fn acquire(&self, wait_timeout: Duration) -> Option<SemaphorePermit<'_>> {
+    fn acquire(self: &Arc<Self>, wait_timeout: Duration) -> Option<SemaphorePermit> {
         let deadline = Instant::now() + wait_timeout;
         let mut available = self.available.lock().unwrap();
         loop {
             if *available > 0 {
                 *available -= 1;
-                return Some(SemaphorePermit { semaphore: self });
+                return Some(SemaphorePermit {
+                    semaphore: Arc::clone(self),
+                });
             }
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
@@ -1131,12 +1171,13 @@ impl BlockingSemaphore {
     }
 }
 
-/// Returns its permit to the [`BlockingSemaphore`] on drop.
-struct SemaphorePermit<'a> {
-    semaphore: &'a BlockingSemaphore,
+/// Returns its permit to the [`BlockingSemaphore`] on drop. Owned rather than borrowed, so
+/// it can outlive the call that took it (see `request_proxied`).
+struct SemaphorePermit {
+    semaphore: Arc<BlockingSemaphore>,
 }
 
-impl Drop for SemaphorePermit<'_> {
+impl Drop for SemaphorePermit {
     fn drop(&mut self) {
         *self.semaphore.available.lock().unwrap() += 1;
         self.semaphore.released.notify_one();
@@ -1181,6 +1222,8 @@ pub struct Daemon {
     size: HistogramVec,
     conn_recycle: CounterVec,
     proxy_rpc: CounterVec,
+    proxy_rpc_abandoned: CounterVec,
+    proxy_rpc_abandoned_held: Gauge,
 }
 
 impl Daemon {
@@ -1242,6 +1285,17 @@ impl Daemon {
                 ),
                 &["result"],
             ),
+            proxy_rpc_abandoned: metrics.counter_vec(
+                MetricOpts::new(
+                    "daemon_rpc_proxied_abandoned",
+                    "Abandoned client daemon RPCs (by result)",
+                ),
+                &["result"],
+            ),
+            proxy_rpc_abandoned_held: metrics.gauge(MetricOpts::new(
+                "daemon_rpc_proxied_abandoned_held",
+                "Client RPC slots currently held by abandoned daemon RPCs",
+            )),
             conn_recycle: metrics.counter_vec(
                 MetricOpts::new(
                     "daemon_rpc_conn_recycled",
@@ -1300,6 +1354,8 @@ impl Daemon {
             size: self.size.clone(),
             conn_recycle: self.conn_recycle.clone(),
             proxy_rpc: self.proxy_rpc.clone(),
+            proxy_rpc_abandoned: self.proxy_rpc_abandoned.clone(),
+            proxy_rpc_abandoned_held: self.proxy_rpc_abandoned_held.clone(),
         })
     }
 
@@ -1462,21 +1518,104 @@ impl Daemon {
     /// occupy a thread indefinitely). Instead each call gets its own short-lived
     /// connection with a short I/O timeout, and `proxy_limit` caps how many may be in
     /// flight at once. Failures are reported to the client rather than retried.
+    ///
+    /// bitcoind does not drop a request when its client disconnects, so a call abandoned
+    /// before the daemon started answering keeps its slot: a background thread waits on the
+    /// same connection until the reply starts (the request finished on that same node), the
+    /// connection closes, or DAEMON_READ_TIMEOUT passes. Without this, every timeout would
+    /// free a slot while leaving work behind in the daemon's queue. Past DAEMON_READ_TIMEOUT,
+    /// or if a proxy in between drops the idle connection, the slot is freed without that
+    /// proof and counted as `expired`/`closed` in `daemon_rpc_proxied_abandoned`.
+    ///
+    /// This includes a timed out handshake. At -rpcmaxconnections its socket may be accepted
+    /// ahead of the indexer's, but there are at most `proxy_limit` of those, whereas freeing
+    /// the slot would let every further attempt queue one more `uptime`.
     #[trace(method = %method)]
     fn request_proxied(&self, method: &str, params: Value) -> Result<Value> {
-        let _permit = self
-            .proxy_limit
-            .acquire(*DAEMON_PROXY_QUEUE_TIMEOUT)
-            .ok_or_else(|| {
-                self.proxy_rpc.with_label_values(&["busy"]).inc();
-                Error::from(ErrorKind::DaemonBusy(format!(
-                    "all {} client RPC slots are in use, gave up waiting after {:?}",
-                    self.proxy_limit.capacity(),
-                    *DAEMON_PROXY_QUEUE_TIMEOUT
-                )))
-            })?;
+        self.request_proxied_with_timeouts(
+            method,
+            params,
+            *DAEMON_PROXY_QUEUE_TIMEOUT,
+            *DAEMON_PROXY_RPC_TIMEOUT,
+            *DAEMON_READ_TIMEOUT,
+        )
+    }
 
-        match self.request_once(method, params, *DAEMON_PROXY_RPC_TIMEOUT) {
+    fn request_proxied_with_timeouts(
+        &self,
+        method: &str,
+        params: Value,
+        queue_timeout: Duration,
+        rpc_timeout: Duration,
+        background_timeout: Duration,
+    ) -> Result<Value> {
+        let permit = self.proxy_limit.acquire(queue_timeout).ok_or_else(|| {
+            self.proxy_rpc.with_label_values(&["busy"]).inc();
+            Error::from(ErrorKind::DaemonBusy(format!(
+                "all {} client RPC slots are in use, gave up waiting after {:?}",
+                self.proxy_limit.capacity(),
+                queue_timeout
+            )))
+        })?;
+
+        let id = self.message_id.next();
+        let req = json!({"method": method, "params": params, "id": id});
+        let mut conn = None;
+        let result = (|| {
+            conn = Some(self.connection_config.connect_once_unchecked(rpc_timeout)?);
+            let conn = conn.as_mut().unwrap();
+            conn.handshake()?;
+            let reply = self.call_jsonrpc_on_connection(method, &req, conn)?;
+            parse_jsonrpc_reply(reply, method, id)
+        })();
+
+        if result.is_err()
+            && conn
+                .as_ref()
+                .is_some_and(|conn| conn.awaiting_response && conn.read_timed_out)
+        {
+            let mut conn = conn.unwrap();
+            let abandoned = self.proxy_rpc_abandoned.clone();
+            let held = self.proxy_rpc_abandoned_held.clone();
+            held.inc();
+            match std::thread::Builder::new()
+                .name("daemon-proxy-response".to_owned())
+                .spawn(move || {
+                    let deadline = Instant::now() + background_timeout;
+                    let _ = conn.read_status_line(deadline);
+                    if !conn.awaiting_response {
+                        abandoned.with_label_values(&["answered"]).inc();
+                        debug!("abandoned client daemon RPC started answering");
+                    } else if Instant::now() >= deadline {
+                        abandoned.with_label_values(&["expired"]).inc();
+                        warn!(
+                            "abandoned client daemon RPC is still unanswered after {:?}, \
+                             freeing its slot",
+                            background_timeout
+                        );
+                    } else {
+                        abandoned.with_label_values(&["closed"]).inc();
+                        warn!(
+                            "abandoned client daemon RPC connection closed or failed \
+                             without a response, freeing its slot"
+                        );
+                    }
+                    drop(conn);
+                    held.dec();
+                    drop(permit);
+                }) {
+                Ok(_) => self.proxy_rpc_abandoned.with_label_values(&["held"]).inc(),
+                Err(err) => {
+                    self.proxy_rpc_abandoned_held.dec();
+                    self.proxy_rpc_abandoned
+                        .with_label_values(&["spawn_failed"])
+                        .inc();
+                    warn!("failed to spawn daemon RPC response reader: {}", err);
+                }
+            }
+        }
+
+        match result {
             Ok(result) => {
                 self.proxy_rpc.with_label_values(&["ok"]).inc();
                 Ok(result)
@@ -1952,7 +2091,7 @@ mod tests {
     };
     use crate::chain::Network;
     use crate::errors::{Error, ErrorKind, Result};
-    use crate::metrics::{CounterVec, HistogramOpts, HistogramVec, MetricOpts};
+    use crate::metrics::{CounterVec, Gauge, HistogramOpts, HistogramVec, MetricOpts};
     use crate::signal::Waiter;
     use error_chain::ChainedError;
     use serde_json::json;
@@ -2594,6 +2733,12 @@ mod tests {
                 .unwrap(),
             proxy_rpc: CounterVec::new(MetricOpts::new("test_proxied", "test"), &["result"])
                 .unwrap(),
+            proxy_rpc_abandoned: CounterVec::new(
+                MetricOpts::new("test_proxied_abandoned", "test"),
+                &["result"],
+            )
+            .unwrap(),
+            proxy_rpc_abandoned_held: Gauge::new("test_proxied_abandoned_held", "test").unwrap(),
         }
     }
 
@@ -3161,7 +3306,7 @@ mod tests {
 
     #[test]
     fn semaphore_hands_out_capacity_permits() {
-        let semaphore = BlockingSemaphore::new(2);
+        let semaphore = Arc::new(BlockingSemaphore::new(2));
         let first = semaphore.acquire(secs(0));
         let second = semaphore.acquire(secs(0));
         assert!(first.is_some());
@@ -3172,7 +3317,7 @@ mod tests {
 
     #[test]
     fn semaphore_permit_is_returned_on_drop() {
-        let semaphore = BlockingSemaphore::new(1);
+        let semaphore = Arc::new(BlockingSemaphore::new(1));
         {
             let _permit = semaphore.acquire(secs(0)).unwrap();
             assert!(semaphore.acquire(secs(0)).is_none());
@@ -3183,14 +3328,14 @@ mod tests {
     #[test]
     fn semaphore_zero_capacity_is_treated_as_one() {
         // A zero cap would wedge every client request, so it is clamped rather than honored.
-        let semaphore = BlockingSemaphore::new(0);
+        let semaphore = Arc::new(BlockingSemaphore::new(0));
         assert_eq!(semaphore.capacity(), 1);
         assert!(semaphore.acquire(secs(0)).is_some());
     }
 
     #[test]
     fn semaphore_gives_up_after_wait_timeout() {
-        let semaphore = BlockingSemaphore::new(1);
+        let semaphore = Arc::new(BlockingSemaphore::new(1));
         let _permit = semaphore.acquire(secs(0)).unwrap();
 
         // This is what stops client requests from piling up behind a wedged daemon: the
@@ -3213,6 +3358,496 @@ mod tests {
         thread::sleep(Duration::from_millis(50));
         drop(permit);
         assert!(waiter.join().unwrap());
+    }
+
+    /// The peer may close with part of our reply unread, which resets the connection.
+    fn assert_peer_closed(socket: &mut impl Read) {
+        match socket.read(&mut [0; 1]) {
+            Ok(0) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => {}
+            other => panic!("the connection is still open: {:?}", other),
+        }
+    }
+
+    fn assert_abandoned_counts(
+        daemon: &Daemon,
+        held: u64,
+        answered: u64,
+        expired: u64,
+        closed: u64,
+    ) {
+        for (result, expected) in [
+            ("held", held),
+            ("answered", answered),
+            ("expired", expired),
+            ("closed", closed),
+            ("spawn_failed", 0),
+        ] {
+            assert_eq!(
+                daemon
+                    .proxy_rpc_abandoned
+                    .with_label_values(&[result])
+                    .get(),
+                expected,
+                "abandoned RPC result: {}",
+                result
+            );
+        }
+        assert_eq!(
+            daemon.proxy_rpc_abandoned_held.get() as u64,
+            held - answered - expired - closed
+        );
+    }
+
+    fn fake_proxied_daemon(
+        respond: impl FnOnce(TcpStream) + Send + 'static,
+    ) -> (Daemon, thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let config = config_for(listener.local_addr().unwrap());
+        let server = thread::spawn(move || {
+            let (socket, _) = listener.accept().unwrap();
+            socket.set_read_timeout(Some(secs(5))).unwrap();
+            let indexer = thread::spawn(move || {
+                serve_jsonrpc(
+                    socket,
+                    "200 OK",
+                    |_| json!({"result": 42, "error": null, "id": 0}),
+                );
+            });
+            let (mut socket, _) = listener.accept().unwrap();
+            socket.set_read_timeout(Some(secs(2))).unwrap();
+            socket.set_write_timeout(Some(secs(2))).unwrap();
+            let mut reader = std::io::BufReader::new(socket.try_clone().unwrap());
+            assert_eq!(read_request(&mut reader).unwrap()["method"], "uptime");
+            let body = json!({"result": 42, "error": null, "id": 0}).to_string();
+            write!(
+                socket,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{}",
+                body.len(),
+                body
+            )
+            .unwrap();
+            assert_eq!(
+                read_request(&mut reader).unwrap()["method"],
+                "sendrawtransaction"
+            );
+            drop(reader);
+            respond(socket);
+            indexer.join().unwrap();
+        });
+        (daemon_for(config), server)
+    }
+
+    #[test]
+    fn proxied_immediate_eof_releases_slot_without_background_reader() {
+        let (daemon, server) = fake_proxied_daemon(drop);
+        let err = daemon
+            .request_proxied_with_timeouts(
+                "sendrawtransaction",
+                json!([]),
+                secs(0),
+                millis(150),
+                secs(2),
+            )
+            .unwrap_err();
+        assert!(matches!(err.kind(), ErrorKind::DaemonUnavailable(_)));
+        assert!(daemon.proxy_limit.acquire(secs(0)).is_some());
+        assert_abandoned_counts(&daemon, 0, 0, 0, 0);
+        drop(daemon);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn proxied_partial_response_releases_slot_without_background_reader() {
+        let (body_tx, body_rx) = std::sync::mpsc::channel();
+        let (daemon, server) = fake_proxied_daemon(move |mut socket| {
+            let body = json!({"result": 42, "error": null, "id": 1}).to_string();
+            write!(
+                socket,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n",
+                body.len()
+            )
+            .unwrap();
+            // The client releases this gate only after its read has timed out.
+            body_rx.recv_timeout(secs(5)).unwrap();
+            assert_eq!(socket.read(&mut [0; 1]).unwrap(), 0);
+        });
+        let err = daemon
+            .request_proxied_with_timeouts(
+                "sendrawtransaction",
+                json!([]),
+                secs(0),
+                millis(150),
+                secs(2),
+            )
+            .unwrap_err();
+        assert!(matches!(err.kind(), ErrorKind::DaemonUnavailable(_)));
+        assert!(daemon.proxy_limit.acquire(secs(0)).is_some());
+        assert_abandoned_counts(&daemon, 0, 0, 0, 0);
+        body_tx.send(()).unwrap();
+        drop(daemon);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn proxied_background_stalled_response_releases_slot() {
+        let (reply_tx, reply_rx) = std::sync::mpsc::channel();
+        let (daemon, server) = fake_proxied_daemon(move |mut socket| {
+            reply_rx.recv_timeout(secs(5)).unwrap();
+            socket
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n")
+                .unwrap();
+            // Never send the body, and keep the socket open until the client closes it.
+            assert_peer_closed(&mut socket);
+        });
+        let err = daemon
+            .request_proxied_with_timeouts(
+                "sendrawtransaction",
+                json!([]),
+                secs(0),
+                millis(150),
+                secs(30),
+            )
+            .unwrap_err();
+        assert!(matches!(err.kind(), ErrorKind::DaemonUnavailable(_)));
+        assert_eq!(daemon.proxy_rpc_abandoned_held.get(), 1);
+        reply_tx.send(()).unwrap();
+        drop(
+            daemon
+                .proxy_limit
+                .acquire(secs(1))
+                .expect("a stalled response body kept the slot"),
+        );
+        assert_abandoned_counts(&daemon, 1, 1, 0, 0);
+        drop(daemon);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn proxied_background_deadline_releases_unanswered_slot() {
+        let (finish_tx, finish_rx) = std::sync::mpsc::channel();
+        let (daemon, server) = fake_proxied_daemon(move |mut socket| {
+            // Keep the connection open without sending a response until the client has
+            // observed the background deadline and checked the counters.
+            finish_rx.recv_timeout(secs(5)).unwrap();
+            assert_eq!(socket.read(&mut [0; 1]).unwrap(), 0);
+        });
+        let err = daemon
+            .request_proxied_with_timeouts(
+                "sendrawtransaction",
+                json!([]),
+                secs(0),
+                millis(100),
+                millis(200),
+            )
+            .unwrap_err();
+        assert!(matches!(err.kind(), ErrorKind::DaemonUnavailable(_)));
+        drop(
+            daemon
+                .proxy_limit
+                .acquire(secs(2))
+                .expect("background deadline did not free the slot"),
+        );
+        assert_abandoned_counts(&daemon, 1, 0, 1, 0);
+        finish_tx.send(()).unwrap();
+        drop(daemon);
+        server.join().unwrap();
+    }
+
+    fn check_proxied_timeout(silent_handshake: bool, indexer_reply: bool, eof: bool) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let config = config_for(listener.local_addr().unwrap());
+        let (finish_tx, finish_rx) = std::sync::mpsc::channel();
+        let (closed_tx, closed_rx) = std::sync::mpsc::channel();
+        let server = thread::spawn(move || {
+            let (socket, _) = listener.accept().unwrap();
+            socket.set_read_timeout(Some(secs(5))).unwrap();
+            let indexer = thread::spawn(move || {
+                serve_jsonrpc(socket, "200 OK", |method| {
+                    json!({"result": 42, "error": null,
+                        "id": if method == "uptime" { 0 } else { 2 }})
+                })
+            });
+
+            let (mut socket, _) = listener.accept().unwrap();
+            socket.set_read_timeout(Some(secs(5))).unwrap();
+            socket.set_write_timeout(Some(secs(5))).unwrap();
+            let mut reader = std::io::BufReader::new(socket.try_clone().unwrap());
+            let mut request = read_request(&mut reader).unwrap();
+            assert_eq!(request["method"], "uptime");
+            if !silent_handshake {
+                let body = json!({"result": 42, "error": null, "id": 0}).to_string();
+                write!(
+                    socket,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{}",
+                    body.len(),
+                    body
+                )
+                .unwrap();
+                request = read_request(&mut reader).unwrap();
+                assert_eq!(request["method"], "sendrawtransaction");
+            }
+            finish_rx.recv_timeout(secs(5)).unwrap();
+            if !eof {
+                let body = json!({"result": 42, "error": null, "id": request["id"]}).to_string();
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                socket.write_all(response.as_bytes()).unwrap();
+                // The background reader must close this connection after the reply.
+                socket.set_read_timeout(Some(secs(1))).unwrap();
+                assert_peer_closed(&mut reader);
+                closed_tx.send(()).unwrap();
+            }
+            drop((reader, socket));
+
+            let (socket, _) = listener.accept().unwrap();
+            socket.set_read_timeout(Some(secs(5))).unwrap();
+            let proxied = serve_jsonrpc(socket, "200 OK", |method| {
+                json!({"result": 42, "error": null,
+                    "id": if method == "uptime" { 0 } else if indexer_reply { 3 } else { 2 }})
+            });
+            (indexer.join().unwrap(), proxied)
+        });
+
+        let daemon = daemon_for(config);
+        let proxy = || {
+            daemon.request_proxied_with_timeouts(
+                "sendrawtransaction",
+                json!([]),
+                millis(20),
+                millis(150),
+                secs(5),
+            )
+        };
+        assert!(matches!(
+            proxy().unwrap_err().kind(),
+            ErrorKind::DaemonUnavailable(_)
+        ));
+        assert!(matches!(
+            proxy().unwrap_err().kind(),
+            ErrorKind::DaemonBusy(_)
+        ));
+        if indexer_reply {
+            assert_eq!(daemon.request("getblockcount", json!([])).unwrap(), 42);
+            assert!(matches!(
+                proxy().unwrap_err().kind(),
+                ErrorKind::DaemonBusy(_)
+            ));
+        }
+        finish_tx.send(()).unwrap();
+        // Wait for the drain rather than assuming it has run by a particular instant.
+        drop(
+            daemon
+                .proxy_limit
+                .acquire(secs(2))
+                .expect("background reader kept the slot"),
+        );
+        if !eof {
+            closed_rx.recv_timeout(secs(2)).unwrap();
+        }
+        assert_abandoned_counts(&daemon, 1, u64::from(!eof), 0, u64::from(eof));
+        assert_eq!(proxy().unwrap(), 42);
+        assert_eq!(
+            daemon.proxy_rpc.with_label_values(&["unavailable"]).get(),
+            1
+        );
+        assert_eq!(
+            daemon.proxy_rpc.with_label_values(&["busy"]).get(),
+            if indexer_reply { 2 } else { 1 }
+        );
+        assert_eq!(daemon.proxy_rpc.with_label_values(&["ok"]).get(), 1);
+        drop(daemon);
+        let (indexer, proxied) = server.join().unwrap();
+        assert_eq!(
+            indexer,
+            if indexer_reply {
+                vec!["uptime", "getblockcount"]
+            } else {
+                vec!["uptime"]
+            }
+        );
+        assert_eq!(proxied, vec!["uptime", "sendrawtransaction"]);
+    }
+
+    #[test]
+    fn proxied_timeout_holds_slot_until_same_connection_reply() {
+        check_proxied_timeout(false, false, false);
+    }
+
+    #[test]
+    fn proxied_handshake_timeout_holds_slot_until_same_connection_reply() {
+        check_proxied_timeout(true, false, false);
+    }
+
+    #[test]
+    fn held_handshake_does_not_block_a_fresh_indexer_socket_at_the_connection_cap() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let config = config_for(listener.local_addr().unwrap());
+        let server = single_slot_daemon(listener, 3, secs(4));
+        let daemon = daemon_for(config);
+
+        // The indexer's socket has the only connection slot, so this one is never accepted.
+        let err = daemon
+            .request_proxied_with_timeouts(
+                "sendrawtransaction",
+                json!([]),
+                secs(0),
+                millis(150),
+                secs(30),
+            )
+            .unwrap_err();
+        assert!(matches!(err.kind(), ErrorKind::DaemonUnavailable(_)));
+        assert_eq!(daemon.proxy_rpc_abandoned_held.get(), 1);
+
+        // The fresh indexer socket queues behind the held one.
+        let started = Instant::now();
+        let mut conn = daemon.conn.lock().unwrap();
+        conn.replace().unwrap();
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < secs(2),
+            "the held socket kept the connection slot, took {:?}",
+            elapsed
+        );
+        assert_serves_getblockcount(&mut conn);
+        drop(conn);
+        drop(daemon.proxy_limit.acquire(secs(2)).unwrap());
+        assert_abandoned_counts(&daemon, 1, 1, 0, 0);
+        drop(daemon);
+
+        assert_eq!(
+            server.join().unwrap(),
+            vec![
+                vec!["uptime"],
+                vec!["uptime"],
+                vec!["uptime", "getblockcount"]
+            ]
+        );
+    }
+
+    #[test]
+    fn proxied_timeout_keeps_slot_after_indexer_reply() {
+        check_proxied_timeout(false, true, false);
+    }
+
+    #[test]
+    fn proxied_timeout_releases_slot_on_eof() {
+        check_proxied_timeout(false, false, true);
+    }
+
+    #[test]
+    fn proxied_complete_error_response_releases_slot_immediately() {
+        for status in ["403 Forbidden", "503 Service Unavailable"] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let config = config_for(listener.local_addr().unwrap());
+            let server = thread::spawn(move || {
+                let (socket, _) = listener.accept().unwrap();
+                socket.set_read_timeout(Some(secs(5))).unwrap();
+                let indexer = thread::spawn(move || {
+                    serve_jsonrpc(
+                        socket,
+                        "200 OK",
+                        |_| json!({"result": 42, "error": null, "id": 0}),
+                    )
+                });
+                for _ in 0..2 {
+                    let (mut socket, _) = listener.accept().unwrap();
+                    socket.set_read_timeout(Some(secs(5))).unwrap();
+                    let mut reader = std::io::BufReader::new(socket.try_clone().unwrap());
+                    for method in ["uptime", "sendrawtransaction"] {
+                        assert_eq!(read_request(&mut reader).unwrap()["method"], method);
+                        write!(socket, "HTTP/1.1 {}\r\nContent-Length: 0\r\n\r\n", status).unwrap();
+                    }
+                    assert_eq!(reader.read(&mut [0; 1]).unwrap(), 0);
+                }
+                indexer.join().unwrap();
+            });
+            let daemon = daemon_for(config);
+            for _ in 0..2 {
+                let err = daemon
+                    .request_proxied_with_timeouts(
+                        "sendrawtransaction",
+                        json!([]),
+                        secs(0),
+                        millis(150),
+                        secs(5),
+                    )
+                    .unwrap_err();
+                if status.starts_with("503") {
+                    assert!(matches!(err.kind(), ErrorKind::DaemonOverloaded(_)));
+                } else {
+                    assert!(matches!(err.kind(), ErrorKind::DaemonUnavailable(_)));
+                }
+                assert!(daemon.proxy_limit.acquire(secs(0)).is_some());
+            }
+            assert_abandoned_counts(&daemon, 0, 0, 0, 0);
+            assert_eq!(daemon.proxy_rpc.with_label_values(&["busy"]).get(), 0);
+            assert_eq!(
+                daemon
+                    .proxy_rpc
+                    .with_label_values(&[if status.starts_with("503") {
+                        "overloaded"
+                    } else {
+                        "unavailable"
+                    }])
+                    .get(),
+                2
+            );
+            drop(daemon);
+            server.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn proxied_connect_failure_releases_slot_immediately() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let config = config_for(listener.local_addr().unwrap());
+        let server = thread::spawn(move || {
+            let (socket, _) = listener.accept().unwrap();
+            socket.set_read_timeout(Some(secs(5))).unwrap();
+            serve_jsonrpc(
+                socket,
+                "200 OK",
+                |_| json!({"result": 42, "error": null, "id": 0}),
+            );
+        });
+        let mut daemon = daemon_for(config);
+        // Keep the port bound without listening, so another test cannot reuse it.
+        let closed =
+            socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).unwrap();
+        closed
+            .bind(
+                &"127.0.0.1:0"
+                    .parse::<std::net::SocketAddr>()
+                    .unwrap()
+                    .into(),
+            )
+            .unwrap();
+        daemon.connection_config.addr = closed.local_addr().unwrap().as_socket().unwrap();
+        for _ in 0..2 {
+            let err = daemon
+                .request_proxied_with_timeouts(
+                    "sendrawtransaction",
+                    json!([]),
+                    secs(0),
+                    millis(150),
+                    secs(5),
+                )
+                .unwrap_err();
+            assert!(matches!(err.kind(), ErrorKind::DaemonUnavailable(_)));
+            assert!(daemon.proxy_limit.acquire(secs(0)).is_some());
+        }
+        assert_eq!(
+            daemon.proxy_rpc.with_label_values(&["unavailable"]).get(),
+            2
+        );
+        assert_abandoned_counts(&daemon, 0, 0, 0, 0);
+        assert_eq!(daemon.proxy_rpc.with_label_values(&["busy"]).get(), 0);
+        drop(daemon);
+        server.join().unwrap();
     }
 
     #[test]
