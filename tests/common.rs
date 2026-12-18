@@ -216,7 +216,16 @@ impl TestRunner {
     }
 
     pub fn sync(&mut self) -> Result<()> {
-        let tip = self.indexer.update(&self.daemon)?;
+        self.sync_chain()?;
+        self.sync_mempool()
+    }
+
+    pub fn sync_chain(&mut self) -> Result<BlockHash> {
+        self.indexer.update(&self.daemon).map_err(Into::into)
+    }
+
+    pub fn sync_mempool(&self) -> Result<()> {
+        let tip = self.query.chain().best_hash();
         assert_eq!(
             Mempool::update(&self.mempool, &self.daemon, &tip)?,
             MempoolSyncStatus::Synced
@@ -448,6 +457,22 @@ impl TestRunner {
             .filter(|family| family.name() == name)
             .flat_map(|family| family.get_metric())
             .map(|metric| metric.get_gauge().value())
+            .sum()
+    }
+
+    pub fn histogram_count(&self, name: &str, label: &str, value: &str) -> u64 {
+        self.metrics
+            .gather()
+            .iter()
+            .filter(|family| family.name() == name)
+            .flat_map(|family| family.get_metric())
+            .filter(|metric| {
+                metric
+                    .get_label()
+                    .iter()
+                    .any(|entry| entry.name() == label && entry.value() == value)
+            })
+            .map(|metric| metric.get_histogram().get_sample_count())
             .sum()
     }
 

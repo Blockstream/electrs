@@ -16,7 +16,7 @@ use serde_json::{from_str, Value};
 
 use electrs_macros::trace;
 
-use crate::chain::Txid;
+use crate::chain::{BlockHash, Txid};
 use crate::config::{Config, RpcLogging};
 use crate::electrum::client_io::write_to_client;
 use crate::electrum::response::{
@@ -110,7 +110,7 @@ fn jsonrpc_code(e: &Error) -> JsonRpcV2Error {
     }
 }
 
-// TODO: implement caching and delta updates
+// TODO: cache status hash computation across connections.
 #[trace]
 fn get_status_hash(txs: Vec<(Txid, Option<BlockId>)>, query: &Query) -> Option<FullHash> {
     if txs.is_empty() {
@@ -176,10 +176,18 @@ macro_rules! conditionally_log_rpc_event {
     };
 }
 
+#[derive(Clone, Copy)]
+struct SubscriptionSnapshot {
+    tip: BlockHash,
+    history_revision: u64,
+    mempool_cursor: u64,
+}
+
 struct Connection {
     query: Arc<Query>,
     last_header_entry: Option<HeaderEntry>,
     status_hashes: HashMap<Sha256dHash, Subscription>,
+    subscription_snapshot: Option<SubscriptionSnapshot>,
     // Shared with the connection reaper (via a Weak), which enforces the
     // maximum connection age by shutting the socket down at the deadline.
     stream: Arc<TcpStream>,
@@ -230,6 +238,7 @@ impl Connection {
             query,
             last_header_entry: None, // disable header subscription for now
             status_hashes: HashMap::new(),
+            subscription_snapshot: None,
             stream,
             addr,
             sender,
@@ -713,8 +722,15 @@ impl Connection {
             .with_label_values(&["periodic_update"])
             .start_timer();
         let mut result = vec![];
-        if let Some(ref mut last_entry) = self.last_header_entry {
-            let entry = self.query.chain().best_header();
+        if self.last_header_entry.is_none() && self.status_hashes.is_empty() {
+            self.subscription_snapshot = None;
+            return Ok(result);
+        }
+        let chain = self.query.chain();
+        let history_revision = chain.history_revision();
+        let tip = if let Some(ref mut last_entry) = self.last_header_entry {
+            let entry = chain.best_header();
+            let tip = *entry.hash();
             if *last_entry != entry {
                 *last_entry = entry;
                 let hex_header = serialize_hex(last_entry.header());
@@ -727,26 +743,83 @@ impl Connection {
                     "params": [header]}),
                 ));
             }
+            tip
+        } else {
+            chain.best_hash()
+        };
+        if self.status_hashes.is_empty() {
+            self.subscription_snapshot = None;
+            return Ok(result);
         }
-        self.stats
-            .subscription_checks
-            .inc_by(self.status_hashes.len() as u64);
-        for (script_hash, subscription) in self.status_hashes.iter_mut() {
-            let history_txids = get_history(&self.query, &script_hash[..], self.txs_limit)?;
-            let new_status_hash = get_status_hash(history_txids, &self.query)
-                .map_or(Value::Null, |h| json!(h.to_lower_hex_string()));
-            if new_status_hash == subscription.status_hash {
-                continue;
+
+        // Snapshot before any history queries. Mutations during notification
+        // processing remain visible to the next tick, even if this tick saw them.
+        let (snapshot, changed) = {
+            let mempool = self.query.mempool();
+            let snapshot = SubscriptionSnapshot {
+                tip,
+                history_revision,
+                mempool_cursor: mempool.subscription_cursor(),
+            };
+            let changed = self
+                .subscription_snapshot
+                .filter(|previous| {
+                    previous.tip == tip
+                        && previous.history_revision == history_revision
+                        && history_revision % 2 == 0
+                })
+                .and_then(|previous| mempool.subscription_changes_since(previous.mempool_cursor))
+                .map(|delta| {
+                    // Probe the smaller side. Copy only matches, and release the
+                    // mempool lock before reading history or computing statuses.
+                    if delta.len() <= self.status_hashes.len() {
+                        delta
+                            .hashes()
+                            .map(Sha256dHash::from_byte_array)
+                            .filter(|hash| self.status_hashes.contains_key(hash))
+                            .collect::<Vec<_>>()
+                    } else {
+                        self.status_hashes
+                            .keys()
+                            .filter(|hash| delta.contains(&hash.to_byte_array()))
+                            .copied()
+                            .collect()
+                    }
+                });
+            (snapshot, changed)
+        };
+
+        let query = self.query.as_ref();
+        let txs_limit = self.txs_limit;
+        let subscription_checks = &self.stats.subscription_checks;
+        let mut check_status =
+            |script_hash: &Sha256dHash, subscription: &mut Subscription| -> Result<()> {
+                subscription_checks.inc();
+                let history_txids = get_history(query, &script_hash[..], txs_limit)?;
+                let new_status_hash = get_status_hash(history_txids, query)
+                    .map_or(Value::Null, |h| json!(h.to_lower_hex_string()));
+                if new_status_hash != subscription.status_hash {
+                    result.push((
+                        NotificationKind::ScriptHash(*script_hash),
+                        json!({
+                    "jsonrpc": "2.0",
+                    "method": "blockchain.scripthash.subscribe",
+                    "params": [script_hash, new_status_hash]}),
+                    ));
+                    subscription.status_hash = new_status_hash;
+                }
+                Ok(())
+            };
+        if let Some(changed) = changed {
+            for hash in changed {
+                check_status(&hash, self.status_hashes.get_mut(&hash).unwrap())?;
             }
-            result.push((
-                NotificationKind::ScriptHash(*script_hash),
-                json!({
-                "jsonrpc": "2.0",
-                "method": "blockchain.scripthash.subscribe",
-                "params": [script_hash, new_status_hash]}),
-            ));
-            subscription.status_hash = new_status_hash;
+        } else {
+            for (hash, subscription) in &mut self.status_hashes {
+                check_status(hash, subscription)?;
+            }
         }
+        self.subscription_snapshot = Some(snapshot);
         timer.observe_duration();
         Ok(result)
     }
