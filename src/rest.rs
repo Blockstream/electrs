@@ -2279,6 +2279,26 @@ mod tests {
     use serde_json::Value;
     use std::collections::HashMap;
 
+    #[cfg(feature = "liquid")]
+    #[test]
+    fn malformed_confidential_address_returns_bad_request() {
+        use bitcoin::bech32::{ByteIterExt, Fe32, Fe32IterExt};
+        use elements::blech32::Blech32m;
+
+        let network = crate::chain::Network::Liquid;
+        let hrp = network.address_params().blech_hrp;
+        // A checksummed v1 address with only 32 bytes of payload cannot contain
+        // the required 33-byte blinding public key.
+        let addr: String = IntoIterator::into_iter([0u8; 32])
+            .bytes_to_fes()
+            .with_checksum::<Blech32m>(&hrp)
+            .with_witness_version(Fe32::P)
+            .chars()
+            .collect();
+        let error = super::address_to_scripthash(&addr, network).unwrap_err();
+        assert_eq!(error.0, StatusCode::BAD_REQUEST);
+    }
+
     fn request_metrics() -> std::sync::Arc<super::RestMetrics> {
         std::sync::Arc::new(super::RestMetrics::new(&crate::metrics::Metrics::new(
             "127.0.0.1:0".parse().unwrap(),

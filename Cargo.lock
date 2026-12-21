@@ -1057,9 +1057,9 @@ dependencies = [
 
 [[package]]
 name = "elements"
-version = "0.26.1"
+version = "0.26.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9d562b364c5d2aced40b01b3f73fc968311787e6813957593d4ffa94cd8733e3"
+checksum = "1210978e2686f892318085f806866014d4788479a37f0a634db97fcb39454bde"
 dependencies = [
  "bech32 0.11.1",
  "bitcoin 0.32.8",
