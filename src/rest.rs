@@ -1680,8 +1680,13 @@ fn handle_blocking_request(
                     .ok_or_else(|| HttpError::from("Missing tx".to_string()))?,
                 _ => return http_message(StatusCode::METHOD_NOT_ALLOWED, "Invalid method", 0),
             };
-            let txid = query.broadcast_raw(&txhex)?;
-            http_message(StatusCode::OK, txid.to_string(), 0)
+            let (txid, indexed) = query.broadcast_raw(&txhex)?;
+            let status = if indexed {
+                StatusCode::OK
+            } else {
+                StatusCode::ACCEPTED
+            };
+            http_message(status, txid.to_string(), 0)
         }
         (&Method::POST, Some(&"txs"), Some(&"package"), None, None, None) => {
             state.set_route("txs/package");
@@ -1739,11 +1744,16 @@ fn handle_blocking_request(
                 }
             })?;
 
-            let result = query
+            let (result, indexed) = query
                 .submit_package(txhexes, maxfeerate, maxburnamount)
                 .map_err(|err| HttpError::from(err.description().to_string()))?;
 
-            json_response(result, TTL_SHORT)
+            let (status, ttl) = if indexed {
+                (StatusCode::OK, TTL_SHORT)
+            } else {
+                (StatusCode::ACCEPTED, 0)
+            };
+            json_response_with_status(result, status, ttl)
         }
 
         (&Method::GET, Some(&"mempool"), None, None, None, None) => {
