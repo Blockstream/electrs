@@ -550,7 +550,7 @@ impl Connection {
             .as_str()
             .ok_or_else(|| invalid_params("non-string tx"))?
             .to_string();
-        let txid = self.query.broadcast_raw(&tx)?;
+        let (txid, _) = self.query.broadcast_raw(&tx)?;
         if let Err(e) = self.sender.try_send(Message::PeriodicUpdate) {
             warn!("failed to issue PeriodicUpdate after broadcast: {}", e);
         }
@@ -568,7 +568,7 @@ impl Connection {
             })?;
         let verbose = bool_from_value_or(params.get(1), "verbose", false)?;
 
-        let result = self.query.submit_package(txhexes, None, None)?;
+        let (result, _) = self.query.submit_package(txhexes, None, None)?;
         if let Err(e) = self.sender.try_send(Message::PeriodicUpdate) {
             warn!(
                 "failed to issue PeriodicUpdate after broadcast_package: {}",

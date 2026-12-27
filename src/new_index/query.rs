@@ -118,23 +118,25 @@ impl Query {
     }
 
     #[trace]
-    pub fn broadcast_raw(&self, txhex: &str) -> Result<Txid> {
+    pub fn broadcast_raw(&self, txhex: &str) -> Result<(Txid, bool)> {
         let revision = self.mempool().revision();
         let txid = self.daemon.broadcast_raw(txhex)?;
         // sendrawtransaction also succeeds when a same-txid tx with a different witness is
         // already in the mempool, so the submitted hex may not be the daemon's copy.
-        self.index_broadcast(&[txid], HashMap::new(), revision);
-        Ok(txid)
+        let indexed = self.index_broadcast(&[txid], HashMap::new(), revision);
+        Ok((txid, indexed))
     }
 
     /// Index accepted transactions locally, taking those in `known` as-is and fetching the rest
     /// from the daemon. The daemon already accepted them, so failures are logged, not returned.
+    /// Returns `true` if the transactions were indexed locally, `false` if deferred to the next
+    /// mempool sync.
     fn index_broadcast(
         &self,
         accepted_txids: &[Txid],
         known: HashMap<Txid, Transaction>,
         revision: u64,
-    ) {
+    ) -> bool {
         if let Err(e) =
             Mempool::ensure_txs_at(&self.mempool, &self.daemon, accepted_txids, known, revision)
         {
@@ -142,7 +144,9 @@ impl Query {
                 "accepted transactions not yet indexed locally, visible after the next mempool sync: {}",
                 e.display_chain()
             );
+            return false;
         }
+        true
     }
 
     #[trace]
@@ -151,7 +155,7 @@ impl Query {
         txhex: Vec<String>,
         maxfeerate: Option<f64>,
         maxburnamount: Option<f64>,
-    ) -> Result<SubmitPackageResult> {
+    ) -> Result<(SubmitPackageResult, bool)> {
         ensure!(
             txhex.len() <= MAX_PACKAGE_TXS,
             ErrorKind::InvalidParams(format!(
@@ -166,11 +170,13 @@ impl Query {
         // Add accepted txs to the local mempool so subscription status updates reflect them
         // immediately (they read from the local mempool), mirroring broadcast_raw() above.
         let accepted_txids = result.accepted_txids();
-        if !accepted_txids.is_empty() {
+        let indexed = if !accepted_txids.is_empty() {
             let known = submitted_txs(&txhex, &result.accepted_as_submitted());
-            self.index_broadcast(&accepted_txids, known, revision);
-        }
-        Ok(result)
+            self.index_broadcast(&accepted_txids, known, revision)
+        } else {
+            true
+        };
+        Ok((result, indexed))
     }
 
     #[trace]
